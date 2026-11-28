@@ -32,8 +32,10 @@
 # Known limits with offloading on:
 #  - IPv6 flows are never offloaded (the PPE classifier holds IPv4 rules
 #    only; the driver skips them) - IPv6 always rides the CPU path;
-#  - PPPoE flows may not take the hardware path (sibling ZX279133 hit exactly
-#    that) - compare against a plain IP uplink if WAN is PPPoE;
+#  - PPPoE flows are offloaded (header inserted upstream, stripped
+#    downstream), except the upstream half of UDP flows: the PPE does no MTU
+#    check after inserting the header, so oversize UDP must reach the CPU to
+#    be fragmented (known-issues PPE-PPPOE); TCP relies on MSS clamping;
 #  - the PPE hash table is small (384 entries on this driver); overflow flows
 #    fall back to software gracefully (driver counters: ppe_add_skip,
 #    ppe_add_fail, under /sys/kernel/debug/92000000.ethernet/).

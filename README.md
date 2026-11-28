@@ -44,7 +44,7 @@
 | 代理栈 homeproxy | ⚠️ | sing-box 1.14.0 + LuCI，经 apk 装入 userdata 卷（Release 附件），订阅导入/中文 |
 | 槽位布局 | ✅ | rootfs 窗口 17M（为内置插件扩容，上限按原厂头位置反推），升级包 21.2 MiB |
 | USB | ❌ | 保持禁用（未贴片，探测挂死） |
-| PPPoE 硬件转发 | ❌ | 未验证（同族 ZX279133 实测不走硬件路径） |
+| PPPoE 硬件转发 | ✅ | PPE 上行插入、下行剥离 PPPoE 头（环回测试床实测下行 888–918 / 上行 593–628 Mbit/s，CPU 基本空闲）；UDP 上行仍走 CPU（PPE 加头后不做 MTU 检查），见 known-issues PPE-PPPOE |
 
 ## 原厂驱动重写线（`native` 分支，实验）
 
