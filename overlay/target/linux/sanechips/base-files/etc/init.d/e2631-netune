@@ -33,7 +33,7 @@ tune_port() {
 	[ -d "/sys/class/net/$ifn" ] || return 0
 	for q in "/sys/class/net/$ifn/queues/rx-"*; do
 		[ -d "$q" ] || continue
-		echo 2 > "$q/rps_cpus" 2>/dev/null
+		echo 1 > "$q/rps_cpus" 2>/dev/null
 		echo 256 > "$q/rps_flow_cnt" 2>/dev/null
 	done
 	for q in "/sys/class/net/$ifn/queues/tx-"*; do

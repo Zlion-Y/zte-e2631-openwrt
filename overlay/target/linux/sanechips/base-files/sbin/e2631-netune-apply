@@ -7,7 +7,7 @@ for ifn in lan1 lan2 lan3 wan; do
 	[ -d "/sys/class/net/$ifn" ] || continue
 	for q in /sys/class/net/$ifn/queues/rx-*; do
 		[ -d "$q" ] || continue
-		echo 2 > "$q/rps_cpus" 2>/dev/null
+		echo 1 > "$q/rps_cpus" 2>/dev/null
 		echo 256 > "$q/rps_flow_cnt" 2>/dev/null
 	done
 	for q in /sys/class/net/$ifn/queues/tx-*; do
@@ -15,3 +15,10 @@ for ifn in lan1 lan2 lan3 wan; do
 		echo 2 > "$q/xps_cpus" 2>/dev/null
 	done
 done
+# Wi-Fi: the mt76 TX worker on CPU0, away from the gmac interrupt and the IDM
+# NAPI thread on CPU1. The driver recreates the thread whenever the radio is
+# (re)loaded, hence here and not once at boot.
+for p in $(pgrep mt76-tx); do
+	taskset -p 1 "$p" >/dev/null 2>&1
+done
+true
