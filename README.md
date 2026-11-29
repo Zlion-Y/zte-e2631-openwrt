@@ -33,7 +33,7 @@
 | 硬件流卸载（IPv4） | ✅ | PPE 直转，实测 ≥395 Mbit/s、CPU 7%；384 条流表，溢出自动回落 |
 | 硬件流卸载（IPv6） | ❌ | 走 CPU 软件路径（PPE 激活时 IPv6 trap 恒开保证正确性） |
 | Wi-Fi 双频 AP | ✅ | 2.4G = HE40（ch1）/ 5G = HE80（ch36）；RF 校准为原厂 caldata 全量透传 |
-| Wi-Fi 硬件加速 | ❌ | 原厂 IDM/NPP 私有栈未移植（~200 Mbit/s CPU 路径）；FFE 实验分支 opt-in |
+| Wi-Fi 转发加速（一致性 DMA） | ⚠️ | ACP 让 MT7916 的 DMA 与 CPU 缓存一致（免缓存维护）+ mt76 对一致性设备写寄存器免 outer_sync + 站点 WTBL 轮询限频 + gmac RX 经可缓存别名拷贝：5G 路由转发 ~200 → ~450 Mbit/s。见 [docs/wifi-accel.md](docs/wifi-accel.md) |
 | 47 MiB userdata 扩展存储 | ✅ | 首启自动采纳（格式化+迁移+启用），重启后接管 ~35 MiB UBIFS；配置零丢失 |
 | LuCI 中文后台（Argon） | ✅ | 板卡页：槽位表 / 在线升级 / WAN 口选择 / 备份 |
 | WAN 侧调试访问 | ✅ | WAN 区放行私网段 22/80/443（**首启无密码，先设密码**） |
