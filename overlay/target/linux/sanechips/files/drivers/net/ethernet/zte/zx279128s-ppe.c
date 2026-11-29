@@ -18,9 +18,11 @@
 
 #include <linux/bitfield.h>
 #include <linux/etherdevice.h>
+#include <linux/hashtable.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ip.h>
+#include <linux/jhash.h>
 #include <linux/rhashtable.h>
 #include <linux/slab.h>
 #include <net/flow_offload.h>
@@ -100,7 +102,23 @@ struct zx_ppe_entry {
 	u16			flow;
 	u16			nh;
 	u8			subnet;
+	/*
+	 * Upstream half of a Wi-Fi station's flow: the frames come in on the
+	 * bridge, and the IDM's ingress hook finds the entry by its tuple.
+	 */
+	bool			up;
+	u8			up_proto;
+	__be16			up_sport, up_dport;
+	__be32			up_saddr, up_daddr;
+	struct hlist_node	up_node;
+	struct rcu_head		rcu;
 };
+
+/*
+ * Upstream entries take PPE flows only to save the CPU the ACKs of
+ * downloads: keep the last ones for flows that carry the payload.
+ */
+#define ZX_PPE_UP_RESERVE	32
 
 const struct rhashtable_params zx_ppe_ht_params = {
 	.head_offset		= offsetof(struct zx_ppe_entry, node),
@@ -235,7 +253,7 @@ static void zx_ppe_slots(const struct zx_ppe_tuple *t, u16 slot[2])
  * key. Words 1-3 are the same constants in every entry of the stock
  * firmware, and so is the 0x44 in word 0.
  */
-static void zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow, int port,
+static void zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow, int brport,
 			      int len_delta, u32 w[9])
 {
 	u8 key[20] = {};
@@ -248,7 +266,7 @@ static void zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow, int port,
 	for (i = 0; i < 7; i++)
 		zx_ppe_put_bits(key, 24 + 16 * i, 16, hw[i]);
 	w[0] = FIELD_PREP(ZX_CLA_W0_FLOW, flow) | ZX_CLA_W0_FWD |
-	       FIELD_PREP(ZX_CLA_W0_EGRESS, ZX_BRPORT(port)) | ZX_CLA_W0_BITS;
+	       FIELD_PREP(ZX_CLA_W0_EGRESS, brport) | ZX_CLA_W0_BITS;
 	/* bits 9-13: frame length change, 4-byte units, sign-magnitude */
 	w[1] = 0xfa11c000 | (abs(len_delta) / 4 | (len_delta < 0 ? 0x10 : 0)) << 9;
 	w[2] = 0x00000608;
@@ -365,6 +383,12 @@ static void zx_ppe_mangle_eth(const struct flow_action_entry *act, void *eth)
 	memcpy(dest, src, act->mangle.mask ? 2 : 4);
 }
 
+static u32 zx_ppe_up_key(u8 proto, __be32 saddr, __be32 daddr, __be16 sport, __be16 dport)
+{
+	return jhash_3words((__force u32)saddr, (__force u32)daddr,
+			    ((__force u32)sport << 16 | (__force u32)dport) ^ proto, 0);
+}
+
 int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 			   struct flow_cls_offload *f)
 {
@@ -378,11 +402,11 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	__be32 new_saddr, new_daddr;
 	/* TC_SETUP_FT only, so the cookie is the nf_flow_table tuple */
 	const struct flow_offload_tuple *tuple = (const void *)f->cookie;
-	bool pppoe_in = false;
+	bool pppoe_in = false, up = false;
 	u16 sid = 0;
 	u16 slot[2];
 	u32 w[17];
-	int i, ret, port, subnet, flow, nh;
+	int i, ret, brport, subnet, flow, nh;
 
 	if (rhashtable_lookup_fast(&adapter->ppe_flows, &f->cookie, zx_ppe_ht_params))
 		return -EEXIST;
@@ -396,8 +420,21 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 			if (adapter->ports[i] &&
 			    adapter->ports[i]->ifindex == match.key->ingress_ifindex)
 				break;
-		if (i == ZX_NUM_PORTS)
-			return -EOPNOTSUPP;
+		if (i == ZX_NUM_PORTS) {
+			/*
+			 * From a Wi-Fi station, in on the bridge: the IDM's
+			 * ingress hook puts its frames in front of the PPE
+			 * once this entry exists.
+			 */
+			struct net_device *idev;
+
+			rcu_read_lock();
+			idev = dev_get_by_index_rcu(&init_net, match.key->ingress_ifindex);
+			up = zx_idm_up_ok(adapter, idev);
+			rcu_read_unlock();
+			if (!up)
+				return -EOPNOTSUPP;
+		}
 	}
 
 	/*
@@ -511,9 +548,24 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	if ((pppoe_in && sid) || (sid && t.proto == IPPROTO_UDP))
 		return -EOPNOTSUPP;
 
-	if (!odev || !zx_eth_is_port(odev))
+	if (!odev)
 		return -EOPNOTSUPP;
-	port = ((struct zx_eth_priv *)netdev_priv(odev))->port;
+	if (up && (sid || pppoe_in || adapter->ppe_count >= ZX_PPE_FLOWS - ZX_PPE_UP_RESERVE))
+		return -EOPNOTSUPP;
+	if (zx_eth_is_port(odev)) {
+		brport = ZX_BRPORT(((struct zx_eth_priv *)netdev_priv(odev))->port);
+	} else if (!sid && !pppoe_in && !up) {
+		/*
+		 * The flow leaves through the bridge itself, not through one of
+		 * our ports: the station is on a port the flowtable does not
+		 * cover, Wi-Fi. The IDM takes it and hands it to the bridge.
+		 */
+		brport = zx_idm_flow_port(adapter, odev);
+		if (brport < 0)
+			return brport;
+	} else {
+		return -EOPNOTSUPP;
+	}
 	if (!is_valid_ether_addr(eth.h_source) || !is_valid_ether_addr(eth.h_dest))
 		return -EOPNOTSUPP;
 
@@ -564,7 +616,7 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_AGING, slot[1], w, 0);
 	if (ret)
 		goto err_nh;
-	zx_ppe_hash_entry(&t, flow, port,
+	zx_ppe_hash_entry(&t, flow, brport,
 			  pppoe_in ? -ZX_PPE_PPPOE_HLEN : sid ? ZX_PPE_PPPOE_HLEN : 0, w);
 	ret = zx_pp_write(adapter, ZX_CLA_BASE,
 			  slot[1] < ZX_PPE_HASH0_SIZE ? ZX_CLA_HASH0 : ZX_CLA_HASH1,
@@ -582,6 +634,17 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		goto err_entry;
 	set_bit(e->hash, adapter->ppe_hash_used);
 	adapter->ppe_count++;
+	if (up) {
+		e->up = true;
+		e->up_proto = t.proto;
+		e->up_saddr = t.saddr;
+		e->up_daddr = t.daddr;
+		e->up_sport = t.sport;
+		e->up_dport = t.dport;
+		hash_add_rcu(adapter->ppe_up_ht, &e->up_node,
+			     zx_ppe_up_key(t.proto, t.saddr, t.daddr, t.sport, t.dport));
+		WRITE_ONCE(adapter->ppe_up_count, adapter->ppe_up_count + 1);
+	}
 	return 0;
 
 err_entry:
@@ -613,6 +676,32 @@ static void zx_ppe_entry_remove(struct zx_eth_adapter *adapter,
 	adapter->ppe_count--;
 }
 
+/* the IDM's ingress hook may still be looking at an upstream entry */
+static void zx_ppe_entry_free(struct zx_eth_adapter *adapter, struct zx_ppe_entry *e)
+{
+	if (!e->up) {
+		kfree(e);
+		return;
+	}
+	hash_del_rcu(&e->up_node);
+	WRITE_ONCE(adapter->ppe_up_count, adapter->ppe_up_count - 1);
+	kfree_rcu(e, rcu);
+}
+
+/* under RCU, from the IDM's ingress hook */
+bool zx_ppe_up_lookup(struct zx_eth_adapter *adapter, u8 proto, __be32 saddr,
+		      __be32 daddr, __be16 sport, __be16 dport)
+{
+	struct zx_ppe_entry *e;
+
+	hash_for_each_possible_rcu(adapter->ppe_up_ht, e, up_node,
+				   zx_ppe_up_key(proto, saddr, daddr, sport, dport))
+		if (e->up_saddr == saddr && e->up_daddr == daddr &&
+		    e->up_sport == sport && e->up_dport == dport && e->up_proto == proto)
+			return true;
+	return false;
+}
+
 int zx_ppe_flow_del(struct zx_eth_adapter *adapter,
 			   struct flow_cls_offload *f)
 {
@@ -623,7 +712,7 @@ int zx_ppe_flow_del(struct zx_eth_adapter *adapter,
 		return -ENOENT;
 	rhashtable_remove_fast(&adapter->ppe_flows, &e->node, zx_ppe_ht_params);
 	zx_ppe_entry_remove(adapter, e);
-	kfree(e);
+	zx_ppe_entry_free(adapter, e);
 	return 0;
 }
 
@@ -833,7 +922,7 @@ static void zx_ppe_flush(void *ptr, void *arg)
 	struct zx_ppe_entry *e = ptr;
 
 	zx_ppe_entry_remove(arg, e);
-	kfree(e);
+	zx_ppe_entry_free(arg, e);
 }
 
 static void zx_ppe_stop(struct zx_eth_adapter *adapter)

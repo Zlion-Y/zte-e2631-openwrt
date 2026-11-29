@@ -138,6 +138,17 @@
  */
 &gmac {
 	status = "okay";
+
+	/*
+	 * The NPP's IDM port (bridge port 6), through which the stock firmware
+	 * hands hardware-NATed flows of Wi-Fi stations to the CPU. Its registers
+	 * sit inside the gmac window (+0x1c8000); see zx279128s-idm.c. Its DMA
+	 * goes through the ACP window like the PCIe masters, so it is coherent.
+	 */
+	idm {
+		interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+		dma-coherent;
+	};
 };
 
 /*

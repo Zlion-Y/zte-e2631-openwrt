@@ -9,6 +9,7 @@
 #define ZX279128S_ETH_H
 
 #include <linux/bitmap.h>
+#include <linux/hashtable.h>
 #include <linux/hrtimer.h>
 #include <linux/if_ether.h>
 #include <linux/mutex.h>
@@ -208,6 +209,7 @@
 
 /* Bridge ports: 0 is the PON side, 1-5 are the switch ports 0-4 */
 #define ZX_BRPORT(p)		((p) + 1)
+#define ZX_IDM_BRPORT		6	/* IDM0, see zx279128s-idm.c */
 
 /* DMA buffer pool: 4096 buffers x 2048 bytes = 8 MiB */
 #define ZX_NUM_BUFFERS		4096
@@ -347,6 +349,13 @@ struct zx_eth_adapter {
 	u32			ppe_count;
 	u32			ppe_add_skip;	/* flows the hardware cannot take */
 	u32			ppe_add_fail;	/* no free entry, access timeout */
+	/* upstream entries of Wi-Fi stations' flows, by tuple (RCU) */
+	DECLARE_HASHTABLE(ppe_up_ht, 8);
+	u32			ppe_up_count;
+	u32			ppe_idm_flows;	/* downstream flows given to the IDM */
+
+	/* Wi-Fi offload engine, NULL if not in use */
+	struct zx_idm		*idm;
 
 	/* Hardware LAN switching between the ports of one Linux bridge */
 	spinlock_t		trap_lock;	/* zx_update_traps() */
@@ -367,6 +376,9 @@ struct zx_eth_adapter {
 	struct notifier_block	sw_switchdev_blocking_nb;
 };
 
+struct dentry;
+struct zx_idm;
+
 /* zx279128s-main.c */
 bool zx_eth_is_port(const struct net_device *dev);
 void zx_set_trap_dmac(struct zx_eth_adapter *adapter, int idx, const u8 *mac);
@@ -377,6 +389,17 @@ void zx_update_traps(struct zx_eth_adapter *adapter);
 void zx_update_mac_tables(struct zx_eth_adapter *adapter);
 int zx_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		    void *type_data);
+
+/* zx279128s-ppe.c, for the IDM */
+bool zx_ppe_up_lookup(struct zx_eth_adapter *adapter, u8 proto, __be32 saddr,
+		      __be32 daddr, __be16 sport, __be16 dport);
+
+/* zx279128s-idm.c */
+int zx_idm_init(struct zx_eth_adapter *adapter);
+void zx_idm_stop(struct zx_eth_adapter *adapter);
+void zx_idm_debugfs_init(struct zx_eth_adapter *adapter, struct dentry *dir);
+int zx_idm_flow_port(struct zx_eth_adapter *adapter, struct net_device *dev);
+bool zx_idm_up_ok(struct zx_eth_adapter *adapter, struct net_device *dev);
 
 /* zx279128s-switch.c */
 void zx_sw_init(struct zx_eth_adapter *adapter);

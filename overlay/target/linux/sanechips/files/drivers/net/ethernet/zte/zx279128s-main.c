@@ -1254,6 +1254,7 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 
 	debugfs_create_devm_seqfile(adapter->dev, "dma_state", dir,
 				    zx_eth_dma_state_show);
+	zx_idm_debugfs_init(adapter, dir);
 }
 
 static int zx_eth_probe(struct platform_device *pdev)
@@ -1467,6 +1468,9 @@ static int zx_eth_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, adapter);
 
+	ret = zx_idm_init(adapter);
+	if (ret)
+		dev_warn(dev, "IDM: not used (%d)\n", ret);
 	zx_sw_init(adapter);
 	schedule_delayed_work(&adapter->mib_work, ZX_MIB_INTERVAL);
 
@@ -1528,6 +1532,7 @@ static void zx_eth_shutdown(struct platform_device *pdev)
 	cancel_work_sync(&adapter->sw_work);
 	cancel_delayed_work_sync(&adapter->mib_work);
 
+	zx_idm_stop(adapter);
 	zx_hw_reset(adapter);
 }
 
