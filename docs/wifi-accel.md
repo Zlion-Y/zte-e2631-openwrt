@@ -51,3 +51,30 @@ ARM 上 `writel()` = `dsb` + `outer_sync()` + store，`outer_sync()` 排空 L2C 
 AX211 5G HE80、本地路由测试床实测：原 ~200 Mbit/s → **~450 Mbit/s**，两核仍有余量。
 数据完整性：300 MB / 1 GiB 下载 sha256 与有线一致。把 Wi-Fi 站点流进一步交给 NPP 的 IDM
 引擎硬件直通（更接近原厂、路由转发可到 ~880 Mbit/s）是在此基础上的下一层。
+
+## NPP IDM：把站点流硬件直通（完整卸载）
+
+一致性 DMA 把 CPU 路径的每包成本压下来，但 Wi-Fi 流仍走 CPU 转发：PPE 的硬件流表只认
+交换口入口，站点在 Wi-Fi 口、PPE 够不着。原厂的做法是 **NPP 的 IDM 口**（Inter-Dispatch
+Module，网桥 6 口 = IDM0）——PPE 做完硬件 NAT 后把帧交给 IDM，驱动不经交换、不经 gmac
+DMA、不经路由/netfilter 直接收走。本层复刻它。
+
+**下行（WAN→站点）：** nf_flow_table 给一条出口是 LAN 网桥的流（站点在 overlay 的 Wi-Fi
+口上，PPE 流表覆盖不到，于是回退成"出网桥"）——`zx279128s-ppe.c` 把它的硬件出口设成
+IDM(6 口)。帧到 `zx279128s-idm.c` 时 MAC/NAT 已改好，RX 缓冲是引擎直接写入、随后变成 skb
+的页片（`napi_build_skb`，零拷贝），直接 `dev_queue_xmit` 给网桥,网桥 FDB 选出 Wi-Fi 口。
+
+**上行（站点→WAN）：** PPE 把 IDM TX 环上的帧当作 6 口收到的帧处理。所以在 Wi-Fi netdev 上
+挂 `NF_NETDEV_INGRESS` 钩子（在网桥之前），命中 PPE 已有上行表项的流就改塞进 IDM TX 环。
+只卸载**纯 TCP ACK**（和 UDP）：GRO 已先跑，上行数据段是合并后的大 skb，超过 IDM 的 2 KiB
+缓冲；且把一条流劈成两条路会乱序。握手/拆连(SYN/FIN/RST)、将尽的 TTL、分片、带 IP 选项的
+都留给 CPU。
+
+**一致性前提：** IDM 的 DMA 也经 ACP 窗口（DTS `idm` 节点标 `dma-coherent`），所以环和缓冲
+是普通可缓存内存、免缓存维护，门铃只需 `dsb(st)`（不走 outer_sync 的全局 L2C 锁）。引擎跨
+re-init 保留环位置和空闲计数（没找到复位位），故每次启动只初始化一次、运行中不拆。
+
+**结果：** AX211 5G HE80、本地路由测试床实测 5G 路由转发 **~450 → ~880 Mbit/s、单流 ~890**，
+两核仍有余量；1 GiB 下载 sha256 与源一致；IDM 零 bad_len/nomem、上行 ACK 卸载计数正常、
+中断模式无风暴。运行态在 `/sys/kernel/debug/92000000.ethernet/idm`。运行时开关(A/B)：
+模块参数 `zx279128s-eth.idm=`（下行）、`idm_up=`（上行 ACK）。
