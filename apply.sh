@@ -383,7 +383,10 @@ assert "FFE control plane source + wiring patch present" \
 assert "overlay ppe.c carries the IPv6 trap fix" \
 	grep -q 'v6 = READ_ONCE(adapter->ppe_active) || !sw' \
 	"$TREE/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-ppe.c"
-assert_one_line "overlay ppe.c stays a small diff (trap fix + FFE seam)" 90 25 \
+assert "overlay ppe.c carries the PPPoE offload" \
+	grep -q 'case FLOW_ACTION_PPPOE_PUSH:' \
+	"$TREE/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-ppe.c"
+assert_one_line "overlay ppe.c stays a bounded diff (trap fix + FFE seam + PPPoE offload)" 210 25 \
 	"target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-ppe.c"
 
 if [ "$APPLY_FAILED" != 0 ]; then

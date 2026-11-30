@@ -6,12 +6,14 @@
  *
  * E2631 overlay note: this file is a FULL COPY of the base tree's
  * target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-ppe.c
- * (overlay cp -r overwrites the base copy) carrying exactly ONE local
- * change: zx_update_traps() keeps the IPv6 ethertype trap on while the PPE
- * is active, because otherwise IPv6 addressed to the router has no path to
- * the CPU (known-issues PPE-IPV6-TCP).  apply.sh asserts the base copy is
- * still at the expected blob so a base-tree update cannot be silently
- * shadowed by this overlay.
+ * (overlay cp -r overwrites the base copy) carrying TWO local changes:
+ *  - zx_update_traps() keeps the IPv6 ethertype trap on while the PPE is
+ *    active, because otherwise IPv6 addressed to the router has no path to
+ *    the CPU (known-issues PPE-IPV6-TCP);
+ *  - PPPoE flows are offloaded with the header inserted upstream and
+ *    stripped downstream by the packet modifier (known-issues PPE-PPPOE).
+ * apply.sh asserts the base copy is still at the expected blob so a
+ * base-tree update cannot be silently shadowed by this overlay.
  */
 
 #include <linux/bitfield.h>
@@ -22,6 +24,7 @@
 #include <linux/rhashtable.h>
 #include <linux/slab.h>
 #include <net/flow_offload.h>
+#include <net/netfilter/nf_flow_table.h>
 
 #include "zx279128s-eth.h"
 #include "zx-ffe-ops.h"
@@ -38,7 +41,57 @@
  * The WAN is a plain switch port here, so the hardware treats both
  * directions of a connection as upstream: both use the upstream key
  * header, and each direction has its own flow (rewrite) index.
+ *
+ * PPPoE (formats from the stock tm.ko: pp_pm_set_{flow,sub_ram,cmd_ram,
+ * pppoe_session_id_ram}_info and the command lists opcDbAddCmdInfoToList
+ * builds): a flow entry points at a SUB entry, whose cmd_addr selects a
+ * command list in the CMD RAM.  Upstream the list rewrites the ethertype to
+ * 0x8864 and inserts the PPPoE header, whose length and PPP protocol the
+ * hardware fills in, with the session id of the flow's subnet from the
+ * session id RAM.  Downstream it rewrites the ethertype to 0x0800 and
+ * deletes the 8 header bytes.  The classifier parses through the PPPoE
+ * header (the stock rules leave the pppoe flag out of the key), so the key
+ * is the same as for plain IPv4; the hash entry only records the length
+ * change.  The packet modifier applies no MTU check after the insertion:
+ * an upstream packet over the PPPoE MTU would leave as an oversize frame
+ * instead of being fragmented, so the upstream half of UDP flows stays on
+ * the CPU and TCP relies on MSS clamping (fw4 mtu_fix).
  */
+
+#define ZX_PM_PPPOE_SID		9	/* session id of each subnet */
+#define ZX_PM_OP_NO_MODIFY	1	/* CMD RAM operations */
+#define ZX_PM_OP_SKIP		2	/* data: halfwords, or a skip-to flag */
+#define ZX_PM_OP_DEL		3	/* data: halfwords */
+#define ZX_PM_OP_REP		5	/* data: the new halfword */
+#define ZX_PM_OP_PPPOE		10	/* insert the PPPoE header */
+#define ZX_PM_SKIP_TO_ETYPE	0x8000	/* skip-to flag: past the VLAN tags */
+#define ZX_PM_CMD_WORD(op, data)	((op) << 16 | (data))
+
+#define ZX_PPE_SUB_PPPOE_UP	1	/* SUB 0 is the plain rewrite */
+#define ZX_PPE_SUB_PPPOE_DOWN	2
+#define ZX_PPE_CMD_PPPOE_UP	14	/* CMD lists, 14 apart as in the stock */
+#define ZX_PPE_CMD_PPPOE_DOWN	28
+#define ZX_PPE_PPPOE_HLEN	8	/* PPPoE header + PPP protocol */
+
+static const u32 zx_ppe_cmd_pppoe_up[] = {
+	ZX_PM_CMD_WORD(ZX_PM_OP_SKIP, 6),	/* both MACs */
+	ZX_PM_CMD_WORD(ZX_PM_OP_SKIP, ZX_PM_SKIP_TO_ETYPE),
+	ZX_PM_CMD_WORD(ZX_PM_OP_REP, ETH_P_PPP_SES),
+	ZX_PM_CMD_WORD(ZX_PM_OP_PPPOE, 0),
+	ZX_PM_CMD_WORD(ZX_PM_OP_NO_MODIFY, 0),
+};
+
+static const u32 zx_ppe_cmd_pppoe_down[] = {
+	ZX_PM_CMD_WORD(ZX_PM_OP_SKIP, 6),
+	ZX_PM_CMD_WORD(ZX_PM_OP_SKIP, ZX_PM_SKIP_TO_ETYPE),
+	ZX_PM_CMD_WORD(ZX_PM_OP_REP, ETH_P_IP),
+	ZX_PM_CMD_WORD(ZX_PM_OP_DEL, ZX_PPE_PPPOE_HLEN / 2),
+	ZX_PM_CMD_WORD(ZX_PM_OP_NO_MODIFY, 0),
+};
+
+/* PPPoE session of each subnet (0: none, which no session can be); the
+ * SoC has one packet processor, so one table */
+static u16 zx_ppe_subnet_sid[ZX_PPE_SUBNETS];
 
 struct zx_ppe_entry {
 	struct rhash_head	node;
@@ -183,7 +236,7 @@ static void zx_ppe_slots(const struct zx_ppe_tuple *t, u16 slot[2])
  * firmware, and so is the 0x44 in word 0.
  */
 static void zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow, int port,
-			      u32 w[9])
+			      int len_delta, u32 w[9])
 {
 	u8 key[20] = {};
 	u16 hw[7];
@@ -196,7 +249,8 @@ static void zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow, int port,
 		zx_ppe_put_bits(key, 24 + 16 * i, 16, hw[i]);
 	w[0] = FIELD_PREP(ZX_CLA_W0_FLOW, flow) | ZX_CLA_W0_FWD |
 	       FIELD_PREP(ZX_CLA_W0_EGRESS, ZX_BRPORT(port)) | ZX_CLA_W0_BITS;
-	w[1] = 0xfa11c000;
+	/* bits 9-13: frame length change, 4-byte units, sign-magnitude */
+	w[1] = 0xfa11c000 | (abs(len_delta) / 4 | (len_delta < 0 ? 0x10 : 0)) << 9;
 	w[2] = 0x00000608;
 	w[3] = 0x80000000;
 	for (i = 0; i < 5; i++)
@@ -208,6 +262,7 @@ struct zx_ppe_rewrite {
 	__be16	new_sport, new_dport;
 	u8	subnet;
 	u16	nh;
+	u16	sub;	/* SUB entry: encapsulation command list */
 };
 
 /* Packet modifier flow entry (12 bytes, little-endian bit fields) */
@@ -230,6 +285,7 @@ static void zx_ppe_flow_entry(const struct zx_ppe_rewrite *r, u32 w[3])
 	zx_ppe_put_bits(b, 40, 1, r->sip);
 	zx_ppe_put_bits(b, 41, 4, r->subnet);
 	zx_ppe_put_bits(b, 50, 9, r->nh);
+	zx_ppe_put_bits(b, 59, 10, r->sub);
 	w[0] = get_unaligned_le32(b);
 	w[1] = get_unaligned_le32(b + 4);
 	w[2] = get_unaligned_le32(b + 8);
@@ -237,7 +293,7 @@ static void zx_ppe_flow_entry(const struct zx_ppe_rewrite *r, u32 w[3])
 
 /* Subnet: source MAC and (for SNAT) source IP of rewritten frames */
 static int zx_ppe_subnet_get(struct zx_eth_adapter *adapter, const u8 *mac,
-			     __be32 ip)
+			     __be32 ip, u16 sid)
 {
 	int i, free = -1;
 	u32 w[2];
@@ -245,7 +301,8 @@ static int zx_ppe_subnet_get(struct zx_eth_adapter *adapter, const u8 *mac,
 	for (i = 0; i < ZX_PPE_SUBNETS; i++) {
 		if (adapter->ppe_subnet[i].refs &&
 		    ether_addr_equal(adapter->ppe_subnet[i].mac, mac) &&
-		    adapter->ppe_subnet[i].ip == ip) {
+		    adapter->ppe_subnet[i].ip == ip &&
+		    zx_ppe_subnet_sid[i] == sid) {
 			adapter->ppe_subnet[i].refs++;
 			return i;
 		}
@@ -259,6 +316,12 @@ static int zx_ppe_subnet_get(struct zx_eth_adapter *adapter, const u8 *mac,
 	if (zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SRC_MAC, free, w, 2))
 		return -ETIMEDOUT;
 	writel(be32_to_cpu(ip), adapter->base + ZX_PP_SNAT_IP(free));
+	if (sid) {
+		w[0] = sid;
+		if (zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_PPPOE_SID, free, w, 1))
+			return -ETIMEDOUT;
+	}
+	zx_ppe_subnet_sid[free] = sid;
 	ether_addr_copy(adapter->ppe_subnet[free].mac, mac);
 	adapter->ppe_subnet[free].ip = ip;
 	adapter->ppe_subnet[free].refs = 1;
@@ -313,6 +376,10 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	struct zx_ppe_entry *e;
 	struct ethhdr eth = {};
 	__be32 new_saddr, new_daddr;
+	/* TC_SETUP_FT only, so the cookie is the nf_flow_table tuple */
+	const struct flow_offload_tuple *tuple = (const void *)f->cookie;
+	bool pppoe_in = false;
+	u16 sid = 0;
 	u16 slot[2];
 	u32 w[17];
 	int i, ret, port, subnet, flow, nh;
@@ -331,6 +398,21 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 				break;
 		if (i == ZX_NUM_PORTS)
 			return -EOPNOTSUPP;
+	}
+
+	/*
+	 * The ingress encapsulation is not part of the match, only of the
+	 * tuple.  The classifier parses through PPPoE, so a downstream PPPoE
+	 * flow taken for plain IPv4 is hit and forwarded with the header
+	 * still on; other encapsulations are not handled at all.  A bridge
+	 * VLAN (in_vlan_ingress) is not on the wire, as in nf_flow_rule_match.
+	 */
+	for (i = 0; i < tuple->encap_num; i++) {
+		if (tuple->in_vlan_ingress & BIT(i))
+			continue;
+		if (tuple->encap[i].proto != htons(ETH_P_PPP_SES) || pppoe_in)
+			return -EOPNOTSUPP;
+		pppoe_in = true;
 	}
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
@@ -414,11 +496,20 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		case FLOW_ACTION_REDIRECT:
 			odev = act->dev;
 			break;
+		case FLOW_ACTION_PPPOE_PUSH:
+			if (sid || !act->pppoe.sid)
+				return -EOPNOTSUPP;
+			sid = act->pppoe.sid;
+			break;
 		default:
-			/* VLAN, PPPoE and tunnel encapsulation are not supported */
+			/* VLAN and tunnel encapsulation are not supported */
 			return -EOPNOTSUPP;
 		}
 	}
+
+	/* PPPoE to PPPoE is not handled; upstream UDP has no MTU check */
+	if ((pppoe_in && sid) || (sid && t.proto == IPPROTO_UDP))
+		return -EOPNOTSUPP;
 
 	if (!odev || !zx_eth_is_port(odev))
 		return -EOPNOTSUPP;
@@ -441,7 +532,7 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	if (!e)
 		return -ENOMEM;
 
-	subnet = zx_ppe_subnet_get(adapter, eth.h_source, rw.sip ? new_saddr : 0);
+	subnet = zx_ppe_subnet_get(adapter, eth.h_source, rw.sip ? new_saddr : 0, sid);
 	if (subnet < 0) {
 		ret = subnet;
 		goto err_free;
@@ -458,6 +549,7 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	}
 	rw.subnet = subnet;
 	rw.nh = nh;
+	rw.sub = pppoe_in ? ZX_PPE_SUB_PPPOE_DOWN : sid ? ZX_PPE_SUB_PPPOE_UP : 0;
 
 	/* next hop: new destination IP (used for DNAT) and MAC */
 	w[0] = rw.dip ? be32_to_cpu(new_daddr) : 0;
@@ -472,7 +564,8 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_AGING, slot[1], w, 0);
 	if (ret)
 		goto err_nh;
-	zx_ppe_hash_entry(&t, flow, port, w);
+	zx_ppe_hash_entry(&t, flow, port,
+			  pppoe_in ? -ZX_PPE_PPPOE_HLEN : sid ? ZX_PPE_PPPOE_HLEN : 0, w);
 	ret = zx_pp_write(adapter, ZX_CLA_BASE,
 			  slot[1] < ZX_PPE_HASH0_SIZE ? ZX_CLA_HASH0 : ZX_CLA_HASH1,
 			  slot[1] % ZX_PPE_HASH0_SIZE, w, 9);
@@ -565,6 +658,37 @@ static const u32 zx_ppe_v4_rule[16] = {
 };
 
 static const u32 zx_ppe_sub[2] = { 0xfc000000, 0x00001fff };
+
+/* A PPPoE command list and the SUB entry pointing at it: SUB bit 11 is
+ * pppoe_en, bits 13-25 the list address; the VLAN and modify-data
+ * addresses stay all-ones (unused) as in zx_ppe_sub. */
+static int zx_ppe_pppoe_prog(struct zx_eth_adapter *adapter, u32 sub, u32 addr,
+			     const u32 *cmd, int n)
+{
+	u32 w[2];
+	int i, ret;
+
+	for (i = 0; i < n; i++) {
+		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_CMD, addr + i, &cmd[i], 1);
+		if (ret)
+			return ret;
+	}
+	w[0] = zx_ppe_sub[0] | addr << 13 | BIT(11);
+	w[1] = zx_ppe_sub[1];
+	return zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SUB, sub, w, 2);
+}
+
+static int zx_ppe_pppoe_progs(struct zx_eth_adapter *adapter)
+{
+	int ret;
+
+	ret = zx_ppe_pppoe_prog(adapter, ZX_PPE_SUB_PPPOE_UP, ZX_PPE_CMD_PPPOE_UP,
+				zx_ppe_cmd_pppoe_up, ARRAY_SIZE(zx_ppe_cmd_pppoe_up));
+	if (ret)
+		return ret;
+	return zx_ppe_pppoe_prog(adapter, ZX_PPE_SUB_PPPOE_DOWN, ZX_PPE_CMD_PPPOE_DOWN,
+				 zx_ppe_cmd_pppoe_down, ARRAY_SIZE(zx_ppe_cmd_pppoe_down));
+}
 
 /* classifier L3 MTU and actions, packet modifier padding of short frames.
  * The "other L3 packet" action (0x38c0cc) keeps the value 1 of the base
@@ -683,6 +807,8 @@ static int zx_ppe_start(struct zx_eth_adapter *adapter)
 	ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_CMD, 0, &cmd, 1);
 	if (!ret)
 		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SUB, 0, zx_ppe_sub, 2);
+	if (!ret)
+		ret = zx_ppe_pppoe_progs(adapter);
 	if (!ret)
 		ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_RULE,
 				  ZX_PPE_V4_RULE, zx_ppe_v4_rule, 16);
