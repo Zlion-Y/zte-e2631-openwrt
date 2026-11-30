@@ -71,6 +71,15 @@ points at something in the repository or at a measurement.
   cause: v1.2 shipped no flow offload (missing kmod-nft-offload + the firewall flag) although the gmac driver has had the full PPE hardware path (zx279128s-ppe.c, TC_SETUP_FT) all along; WiFi-originated flows are architecturally rejected by the PPE (ingress must be a switch port) and stay on the CPU software path (~200M) - the vendor reaches gigabit over WiFi only via its private IDM/NPP engines on the 4.1 kernel
   workaround: none needed for wired; do NOT use /proc/net/dev WAN counters to measure PPE traffic (hardware-forwarded packets are invisible there) - read ppe_flows in /sys/kernel/debug/92000000.ethernet/dma_state instead
   next: find an unthrottled server to probe the true PPE ceiling (395M was still climbing when stopped); PPPoE uplinks may not take the hardware path (sibling ZX279133 hit exactly that)
+
+- id: WIFI-FWD-THROUGHPUT
+  severity: minor
+  status: improved
+  surface: wi-fi
+  symptom: routed WAN->Wi-Fi download on 5G HE80 was ~200 Mbit/s with both A9 cores saturated
+  verified: yes - AX211 5G HE80 on a local routed testbed, ~200 -> ~450 Mbit/s, 300 MB / 1 GiB sha256 identical to wired; cores no longer saturated
+  cause: not the mt76/mac80211 stack but non-coherent DMA cache maintenance - every MT7916 TX map/unmap and every gmac RX memcpy out of the non-cacheable BMU pool goes through the global L2C lock this SoC needs (CONFIG_CACHE_L2X0_IO_LOCK, patch 005). The vendor avoids it by running the radio DMA through the A9 ACP (coherent) and handing Wi-Fi flows to the NPP IDM.
+  workaround: none needed - the ACP coherent-DMA layer (DT dma-coherent + acp node + mach window, mt76 skips cache maintenance and outer_sync, gmac RX copies through a cacheable alias, sta_poll rate-limited) is on by default. See docs/wifi-accel.md. Steering station flows straight through the NPP IDM (closer to vendor, ~880 Mbit/s) is the next layer on top.
 - id: PPE-IPV6-TCP
   severity: major
   status: mitigated

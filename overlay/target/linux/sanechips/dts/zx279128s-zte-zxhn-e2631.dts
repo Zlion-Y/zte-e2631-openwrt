@@ -251,13 +251,35 @@
 	enable-gpios = <&gpio3 7 GPIO_ACTIVE_HIGH>;
 	phys = <&crm1_pcie0_phy>;
 	phy-names = "pcie";
+	dma-coherent;
 	status = "okay";
 };
 
 &pcie1 {
 	phys = <&crm1_pcie1_phy>;
 	phy-names = "pcie";
+	dma-coherent;
 	status = "okay";
+};
+
+/*
+ * Coherent PCIe DMA, as on the stock firmware: its kernel opens the ACP
+ * window at 0x00a20000 in zx279128_init_machine() (CONFIG_IO_CACHE_COHERENCY)
+ * and its mt7916.ko sets up the radio with coherent=1. With the window on,
+ * PCIe masters snoop the CPU caches, so the dma-coherent above lets the
+ * MT7916 run with no cache maintenance at all: dma_map/unmap and the
+ * page_pool syncs become no-ops. On this SoC every one of those is an L2C
+ * operation under the global l2x0 lock (CONFIG_CACHE_L2X0_IO_LOCK), and
+ * that is what capped Wi-Fi forwarding on the CPU. The machine code
+ * (arch/arm/mach-zte/zx279128s.c) programs the window from this node before
+ * any of the masters is probed. dma-coherent without the window corrupts
+ * memory, so the two go together.
+ */
+&{/soc} {
+	acp@a20000 {
+		compatible = "zte,zx279128s-acp";
+		reg = <0x00a20000 0x100>;
+	};
 };
 
 /*
