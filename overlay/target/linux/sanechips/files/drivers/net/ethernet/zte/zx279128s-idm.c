@@ -1,0 +1,705 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * ZX279128S IDM: hardware-NATed flows to and from Wi-Fi stations.
+ *
+ * The IDM is the NPP's second CPU port: bridge port 6 (IDM0) of the packet
+ * processor, next to the five switch ports.  The stock firmware sends the
+ * flows of Wi-Fi stations there once the PPE has NATed them, so that its
+ * Wi-Fi driver takes the frames without the switch, the gmac DMA, routing
+ * or netfilter touching them.  Same here:
+ *
+ *  - downstream: a flow whose egress is the LAN bridge itself (a Wi-Fi
+ *    station: its port is not one of ours, so nf_flow_table hands us the
+ *    bridge) gets bridge port 6 as its egress; the frame arrives here with
+ *    MAC and NAT rewritten and goes straight to the bridge, whose FDB picks
+ *    the Wi-Fi port.  RX buffers are page fragments the engine writes into
+ *    and that become the skb: no copy.
+ *  - upstream: the PPE takes frames from the IDM's TX ring as if they had
+ *    been received on port 6, so the pure TCP ACKs (and UDP) of offloaded
+ *    flows that arrive from a station are put on that ring from an ingress
+ *    hook on the Wi-Fi netdevs, ahead of the bridge.
+ *
+ * Register layout and init sequence from the stock plat-zxylzb_9128S.ko
+ * (pon_npp_idm_init, idm_net_poll, idm_net_tx), which is not stripped:
+ *
+ *  +00 ctrl  +04 TX ring  +08 RX ring  +0c ring depths  +20 irq status
+ *  +24 irq mask (b2 RX)  +40 TX: n << 16 kick, n done-ack  +44 TX done
+ *  +48 RX: refilled << 16 | consumed  +4c RX: free << 16 | ready
+ *  desc 8 bytes: w0 address; RX w1 b0-13 length, b31 port;
+ *                TX w1 length | prio << 28 | port << 31
+ *
+ * The engine's DMA goes through the ACP window (see arch/arm/mach-zte), so
+ * the device-tree node is dma-coherent and rings and buffers are plain
+ * cacheable memory.  The length the engine writes into an RX descriptor is
+ * only visible through a cacheable mapping (the ACP allocates the line in
+ * the cache): a non-coherent setup reads 0 there, hence the requirement.
+ *
+ * The engine keeps its ring positions, prefetched descriptors and free count
+ * across a re-init (no reset bit is known), so it is set up once per boot
+ * and never torn down.
+ */
+#include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
+#include <linux/etherdevice.h>
+#include <linux/if_bridge.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/ip.h>
+#include <linux/jhash.h>
+#include <linux/moduleparam.h>
+#include <linux/netdevice.h>
+#include <linux/netfilter.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_device.h>
+#include <linux/of_irq.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/seq_file.h>
+#include <linux/tcp.h>
+#include <net/ip.h>
+#include "zx279128s-eth.h"
+
+#define ZX_IDM_REGS		0x1c8000	/* NPP + 0x8000 */
+#define ZX_IDM_CTRL		0x00
+#define ZX_IDM_TX_RING		0x04
+#define ZX_IDM_RX_RING		0x08
+#define ZX_IDM_DEPTHS		0x0c
+#define ZX_IDM_IRQ_STATUS	0x20
+#define ZX_IDM_IRQ_MASK		0x24
+#define ZX_IDM_TX		0x40
+#define ZX_IDM_TX_DONE		0x44
+#define ZX_IDM_RX		0x48
+#define ZX_IDM_RX_STATE		0x4c
+
+#define ZX_IDM_IRQ_ALL		0x1f
+#define ZX_IDM_IRQ_RX		0x14	/* b2 RX and b4, as the stock ISR masks */
+
+#define ZX_IDM_RX_N		2048
+#define ZX_IDM_TX_N		1024
+#define ZX_IDM_BUF_SZ		2048
+#define ZX_IDM_BUF_OFF		64
+#define ZX_IDM_RX_MAX		(SKB_WITH_OVERHEAD(ZX_IDM_BUF_SZ) - ZX_IDM_BUF_OFF)
+
+#define ZX_IDM_POLL_US		250	/* without an interrupt */
+#define ZX_IDM_BACKSTOP_US	2000	/* with one: lost-edge backstop */
+#define ZX_IDM_MAX_HOOKS	8	/* Wi-Fi netdevs with an upstream hook */
+
+/*
+ * Runtime switches, also for A/B measurements: they only affect flows
+ * offloaded after the change.
+ */
+static bool zx_idm_down = true;
+module_param_named(idm, zx_idm_down, bool, 0644);
+MODULE_PARM_DESC(idm, "offload flows to Wi-Fi stations through the IDM");
+static bool zx_idm_up = true;
+module_param_named(idm_up, zx_idm_up, bool, 0644);
+MODULE_PARM_DESC(idm_up, "also offload their ACKs (and UDP) from the stations");
+/*
+ * The gmac interrupt and RPS live on CPU1 and the mt76 TX worker is moved to
+ * CPU0 (e2631-netune); the IDM NAPI thread goes next to the gmac.
+ */
+static int zx_idm_napi_cpu = 1;
+module_param_named(idm_napi_cpu, zx_idm_napi_cpu, int, 0444);
+MODULE_PARM_DESC(idm_napi_cpu, "CPU of the threaded IDM NAPI and its interrupt (-1: softirq)");
+
+struct zx_idm {
+	struct zx_eth_adapter	*adapter;
+	struct device		*dev;		/* the dma-coherent "idm" node */
+	void __iomem		*regs;
+
+	__le32			*rxr, *txr;
+	dma_addr_t		rxr_dma, txr_dma;
+	void			*rxbuf[ZX_IDM_RX_N];
+	dma_addr_t		rxbuf_dma[ZX_IDM_RX_N];
+	unsigned int		rx_head;
+	struct sk_buff		*txskb[ZX_IDM_TX_N];
+	dma_addr_t		txskb_dma[ZX_IDM_TX_N];
+	unsigned int		tx_head, tx_tail, tx_inflight;
+	spinlock_t		tx_lock;
+
+	struct net_device	*napi_dev;
+	struct napi_struct	napi;
+	struct hrtimer		timer;
+	int			irq;
+	bool			use_irq;
+	bool			stopped;
+
+	/* the bridge the downstream flows leave through; under ppe_lock */
+	struct net_device __rcu	*br;
+	struct notifier_block	nb;
+	struct nf_hook_ops	hooks[ZX_IDM_MAX_HOOKS];
+
+	u64	rx, rx_bytes, rx_bad_len, rx_nomem, rx_nobr;
+	u64	tx, tx_done, tx_full, tx_err, up_diverted;
+	u64	irqs, irqs_last, storms;
+};
+
+static inline u32 zx_idm_rr(struct zx_idm *idm, u32 reg)
+{
+	return readl_relaxed(idm->regs + reg);
+}
+
+static inline void zx_idm_wr(struct zx_idm *idm, u32 reg, u32 val)
+{
+	writel_relaxed(val, idm->regs + reg);
+}
+
+/*
+ * Rings and buffers are coherent, so a doorbell only needs the stores before
+ * it ordered: dsb, not writel()'s outer_sync, which takes the global L2C
+ * lock on this SoC.
+ */
+static inline void zx_idm_kick(struct zx_idm *idm, u32 reg, u32 val)
+{
+	dsb(st);
+	writel_relaxed(val, idm->regs + reg);
+}
+
+static bool zx_idm_ready(struct zx_eth_adapter *adapter)
+{
+	return adapter->idm && !READ_ONCE(adapter->idm->stopped);
+}
+
+/* ---- downstream: IDM RX -> bridge ---------------------------------- */
+
+static void zx_idm_to_bridge(struct zx_idm *idm, struct sk_buff *skb)
+{
+	const struct iphdr *iph = (const struct iphdr *)(skb->data + ETH_HLEN);
+	struct net_device *br;
+
+	rcu_read_lock();
+	br = rcu_dereference(idm->br);
+	if (unlikely(!br)) {
+		rcu_read_unlock();
+		idm->rx_nobr++;
+		napi_consume_skb(skb, 1);
+		return;
+	}
+	/*
+	 * mac80211 queues per flow: give it the hash so that it does not run
+	 * the flow dissector and siphash on every frame. The PPE only sends
+	 * IPv4 TCP and UDP here.
+	 */
+	if (likely(skb->len >= ETH_HLEN + sizeof(*iph) + 4 && iph->version == 4 &&
+		   iph->ihl == 5))
+		skb_set_hash(skb, jhash_3words((__force u32)iph->saddr,
+					       (__force u32)iph->daddr,
+					       *(const u32 *)(iph + 1), iph->protocol),
+			     PKT_HASH_TYPE_L4);
+	skb->dev = br;
+	skb_reset_mac_header(skb);
+	skb->protocol = eth_hdr(skb)->h_proto;
+	skb_set_network_header(skb, ETH_HLEN);
+	dev_queue_xmit(skb);
+	rcu_read_unlock();
+}
+
+static unsigned int zx_idm_frame_len(const u8 *d, u32 w1)
+{
+	unsigned int len = w1 & 0x3fff;
+
+	if (len)
+		return len;
+	/* no length reported: take it from the IPv4 header */
+	if (d[12] == 0x08 && d[13] == 0x00)
+		return ETH_HLEN + ((d[16] << 8) | d[17]);
+	return 0;
+}
+
+static int zx_idm_rx_buf(struct zx_idm *idm, unsigned int i, gfp_t gfp)
+{
+	void *buf = gfp == GFP_ATOMIC ? napi_alloc_frag(ZX_IDM_BUF_SZ) :
+					netdev_alloc_frag(ZX_IDM_BUF_SZ);
+	dma_addr_t dma;
+
+	if (!buf)
+		return -ENOMEM;
+	dma = dma_map_single(idm->dev, buf + ZX_IDM_BUF_OFF, ZX_IDM_RX_MAX,
+			     DMA_FROM_DEVICE);
+	if (dma_mapping_error(idm->dev, dma)) {
+		skb_free_frag(buf);
+		return -ENOMEM;
+	}
+	idm->rxbuf[i] = buf;
+	idm->rxbuf_dma[i] = dma;
+	idm->rxr[i * 2] = cpu_to_le32(dma);
+	idm->rxr[i * 2 + 1] = 0;
+	return 0;
+}
+
+static int zx_idm_rx(struct zx_idm *idm, int budget)
+{
+	u32 ready = zx_idm_rr(idm, ZX_IDM_RX_STATE) & 0xffff;
+	int n = 0;
+
+	dma_rmb();
+	while (n < ready && n < budget) {
+		unsigned int i = idm->rx_head;
+		u32 w1 = le32_to_cpu(idm->rxr[i * 2 + 1]);
+		void *buf = idm->rxbuf[i];
+		dma_addr_t dma = idm->rxbuf_dma[i];
+		unsigned int len = zx_idm_frame_len(buf + ZX_IDM_BUF_OFF, w1);
+		struct sk_buff *skb = NULL;
+
+		if (unlikely(zx_idm_rx_buf(idm, i, GFP_ATOMIC))) {
+			/* drop the frame, hand the buffer back */
+			idm->rx_nomem++;
+			idm->rxr[i * 2 + 1] = 0;
+		} else {
+			dma_unmap_single(idm->dev, dma, ZX_IDM_RX_MAX, DMA_FROM_DEVICE);
+			if (likely(len >= ETH_HLEN && len <= ZX_IDM_RX_MAX))
+				skb = napi_build_skb(buf, ZX_IDM_BUF_SZ);
+			if (likely(skb)) {
+				skb_reserve(skb, ZX_IDM_BUF_OFF);
+				skb_put(skb, len);
+			} else {
+				idm->rx_bad_len++;
+				skb_free_frag(buf);
+			}
+		}
+		idm->rx_head = (i + 1) % ZX_IDM_RX_N;
+		n++;
+		if (skb) {
+			idm->rx++;
+			idm->rx_bytes += len;
+			zx_idm_to_bridge(idm, skb);
+		}
+	}
+	if (n)
+		zx_idm_kick(idm, ZX_IDM_RX, n << 16 | n);
+	return n;
+}
+
+/* ---- upstream: IDM TX -> PPE ---------------------------------------- */
+
+static void zx_idm_tx_reclaim(struct zx_idm *idm)
+{
+	u32 done = zx_idm_rr(idm, ZX_IDM_TX_DONE) & 0xffff;
+	unsigned long flags;
+	unsigned int n;
+
+	if (!done)
+		return;
+	spin_lock_irqsave(&idm->tx_lock, flags);
+	for (n = 0; n < done && idm->tx_inflight; n++) {
+		unsigned int i = idm->tx_tail;
+
+		dma_unmap_single(idm->dev, idm->txskb_dma[i], idm->txskb[i]->len,
+				 DMA_TO_DEVICE);
+		dev_consume_skb_any(idm->txskb[i]);
+		idm->txskb[i] = NULL;
+		idm->tx_tail = (i + 1) % ZX_IDM_TX_N;
+		idm->tx_inflight--;
+	}
+	zx_idm_wr(idm, ZX_IDM_TX, n);
+	idm->tx_done += n;
+	spin_unlock_irqrestore(&idm->tx_lock, flags);
+}
+
+/* consumes the skb: an Ethernet frame, skb->data at the MAC header */
+static int zx_idm_xmit(struct zx_idm *idm, struct sk_buff *skb)
+{
+	unsigned long flags;
+	unsigned int i;
+	dma_addr_t dma;
+
+	if (skb_linearize(skb) || skb->len > ZX_IDM_BUF_SZ)
+		goto drop;
+	if (skb_put_padto(skb, ETH_ZLEN))
+		return -ENOMEM;
+	dma = dma_map_single(idm->dev, skb->data, skb->len, DMA_TO_DEVICE);
+	if (dma_mapping_error(idm->dev, dma))
+		goto drop;
+
+	spin_lock_irqsave(&idm->tx_lock, flags);
+	if (idm->tx_inflight >= ZX_IDM_TX_N - 1) {
+		idm->tx_full++;
+		spin_unlock_irqrestore(&idm->tx_lock, flags);
+		dma_unmap_single(idm->dev, dma, skb->len, DMA_TO_DEVICE);
+		goto drop;
+	}
+	i = idm->tx_head;
+	idm->txskb[i] = skb;
+	idm->txskb_dma[i] = dma;
+	idm->txr[i * 2] = cpu_to_le32(dma);
+	/* IDM0, priority 0 */
+	idm->txr[i * 2 + 1] = cpu_to_le32(skb->len);
+	idm->tx_head = (i + 1) % ZX_IDM_TX_N;
+	idm->tx_inflight++;
+	idm->tx++;
+	zx_idm_kick(idm, ZX_IDM_TX, 1 << 16);
+	spin_unlock_irqrestore(&idm->tx_lock, flags);
+	return 0;
+
+drop:
+	dev_kfree_skb_any(skb);
+	return -EINVAL;
+}
+
+/*
+ * NF_NETDEV_INGRESS on the Wi-Fi netdevs, before the bridge: frames of a
+ * flow the PPE has an upstream entry for go to the IDM TX ring instead.
+ * Only pure TCP ACKs: GRO already ran, so data segments of uploads arrive
+ * merged, far beyond the IDM's 2 KiB buffers, and sending part of a flow one
+ * way and the rest the other reorders it.  Connection setup and teardown,
+ * expiring TTLs, fragments and IP options stay with the CPU.
+ */
+static unsigned int zx_idm_up_hook(void *priv, struct sk_buff *skb,
+				   const struct nf_hook_state *state)
+{
+	struct zx_idm *idm = priv;
+	struct zx_eth_adapter *adapter = idm->adapter;
+	const struct iphdr *iph;
+	const __be16 *ports;
+	struct net_device *br;
+
+	if (!READ_ONCE(adapter->ppe_up_count) || !READ_ONCE(zx_idm_up) ||
+	    skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
+	    skb->len > ETH_DATA_LEN || !pskb_may_pull(skb, sizeof(*iph) + 20))
+		return NF_ACCEPT;
+	iph = ip_hdr(skb);
+	if (iph->ihl != 5 || ip_is_fragment(iph) || iph->ttl <= 1 ||
+	    (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP))
+		return NF_ACCEPT;
+	/* routed by us: addressed to the bridge (pkt_type is OTHERHOST here) */
+	br = rcu_dereference(idm->br);
+	if (!br || !ether_addr_equal(eth_hdr(skb)->h_dest, br->dev_addr))
+		return NF_ACCEPT;
+	if (iph->protocol == IPPROTO_TCP) {
+		const struct tcphdr *th = (const struct tcphdr *)(iph + 1);
+
+		if (tcp_flag_word(th) & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST))
+			return NF_ACCEPT;
+		if (ntohs(iph->tot_len) != sizeof(*iph) + th->doff * 4)
+			return NF_ACCEPT;
+	}
+	ports = (const __be16 *)(iph + 1);
+	if (!zx_ppe_up_lookup(adapter, iph->protocol, iph->saddr, iph->daddr,
+			      ports[0], ports[1]))
+		return NF_ACCEPT;
+	__skb_push(skb, skb->data - skb_mac_header(skb));
+	if (zx_idm_xmit(idm, skb))
+		idm->tx_err++;
+	else
+		idm->up_diverted++;
+	return NF_STOLEN;
+}
+
+static void zx_idm_hook_dev(struct zx_idm *idm, struct net_device *dev, bool on)
+{
+	int i;
+
+	if (!IS_ENABLED(CONFIG_NETFILTER_INGRESS) || !dev->ieee80211_ptr ||
+	    !net_eq(dev_net(dev), &init_net))
+		return;
+	for (i = 0; i < ZX_IDM_MAX_HOOKS; i++) {
+		struct nf_hook_ops *ops = &idm->hooks[i];
+
+		if (on && !ops->dev) {
+			*ops = (struct nf_hook_ops){
+				.hook = zx_idm_up_hook, .priv = idm,
+				.pf = NFPROTO_NETDEV, .hooknum = NF_NETDEV_INGRESS,
+				.priority = -10, .dev = dev,
+			};
+			if (nf_register_net_hook(&init_net, ops))
+				ops->dev = NULL;
+			return;
+		}
+		if (!on && ops->dev == dev) {
+			nf_unregister_net_hook(&init_net, ops);
+			ops->dev = NULL;
+			return;
+		}
+	}
+}
+
+static int zx_idm_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct zx_idm *idm = container_of(nb, struct zx_idm, nb);
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct zx_eth_adapter *adapter = idm->adapter;
+
+	switch (event) {
+	case NETDEV_REGISTER:
+		zx_idm_hook_dev(idm, dev, true);
+		break;
+	case NETDEV_UNREGISTER:
+		zx_idm_hook_dev(idm, dev, false);
+		mutex_lock(&adapter->ppe_lock);
+		if (rcu_access_pointer(idm->br) == dev) {
+			RCU_INIT_POINTER(idm->br, NULL);
+			synchronize_net();
+			dev_put(dev);
+		}
+		mutex_unlock(&adapter->ppe_lock);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+/* ---- called by the PPE (ppe_lock held) ------------------------------- */
+
+/*
+ * IDM frames go to one bridge: the first one a flow of a station uses
+ * (either half - nf_flow_table offers the station's own direction first).
+ */
+static bool zx_idm_bridge(struct zx_eth_adapter *adapter, struct net_device *dev)
+{
+	struct zx_idm *idm = adapter->idm;
+	struct net_device *br;
+
+	if (!dev || !netif_is_bridge_master(dev))
+		return false;
+	br = rcu_dereference_protected(idm->br, lockdep_is_held(&adapter->ppe_lock));
+	if (br)
+		return br == dev;
+	dev_hold(dev);
+	rcu_assign_pointer(idm->br, dev);
+	dev_info(adapter->dev, "IDM: flows of Wi-Fi stations on %s offloaded\n", dev->name);
+	return true;
+}
+
+/* the egress bridge port for a flow that leaves through @dev, or < 0 */
+int zx_idm_flow_port(struct zx_eth_adapter *adapter, struct net_device *dev)
+{
+	if (!zx_idm_ready(adapter) || !READ_ONCE(zx_idm_down) ||
+	    !zx_idm_bridge(adapter, dev))
+		return -EOPNOTSUPP;
+	adapter->ppe_idm_flows++;
+	return ZX_IDM_BRPORT;
+}
+
+/* whether the upstream half of a flow that came in on @dev can be offloaded */
+bool zx_idm_up_ok(struct zx_eth_adapter *adapter, struct net_device *dev)
+{
+	return zx_idm_ready(adapter) && READ_ONCE(zx_idm_up) && zx_idm_bridge(adapter, dev);
+}
+
+/* ---- NAPI, interrupt, timer ----------------------------------------- */
+
+static int zx_idm_poll(struct napi_struct *napi, int budget)
+{
+	struct zx_idm *idm = container_of(napi, struct zx_idm, napi);
+	int done;
+
+	zx_idm_tx_reclaim(idm);
+	done = zx_idm_rx(idm, budget);
+	if (done < budget && napi_complete_done(napi, done) && idm->use_irq)
+		zx_idm_wr(idm, ZX_IDM_IRQ_MASK,
+			  zx_idm_rr(idm, ZX_IDM_IRQ_MASK) & ~ZX_IDM_IRQ_RX);
+	return done;
+}
+
+static irqreturn_t zx_idm_isr(int irq, void *data)
+{
+	struct zx_idm *idm = data;
+
+	idm->irqs++;
+	zx_idm_wr(idm, ZX_IDM_IRQ_MASK, zx_idm_rr(idm, ZX_IDM_IRQ_MASK) | ZX_IDM_IRQ_RX);
+	napi_schedule(&idm->napi);
+	return IRQ_HANDLED;
+}
+
+static enum hrtimer_restart zx_idm_timer(struct hrtimer *t)
+{
+	struct zx_idm *idm = container_of(t, struct zx_idm, timer);
+
+	if (idm->use_irq) {
+		/* more than one interrupt per microsecond: stuck, poll instead */
+		if (idm->irqs - idm->irqs_last > ZX_IDM_BACKSTOP_US) {
+			idm->storms++;
+			idm->use_irq = false;
+			zx_idm_wr(idm, ZX_IDM_IRQ_MASK, ZX_IDM_IRQ_ALL);
+			disable_irq_nosync(idm->irq);
+			dev_warn(idm->adapter->dev, "IDM: interrupt storm, polling\n");
+		}
+		idm->irqs_last = idm->irqs;
+	}
+	if ((zx_idm_rr(idm, ZX_IDM_RX_STATE) & 0xffff) || idm->tx_inflight)
+		napi_schedule(&idm->napi);
+	hrtimer_forward_now(t, us_to_ktime(idm->use_irq ? ZX_IDM_BACKSTOP_US :
+							  ZX_IDM_POLL_US));
+	return HRTIMER_RESTART;
+}
+
+static int zx_idm_show(struct seq_file *s, void *data)
+{
+	struct zx_eth_adapter *adapter = dev_get_drvdata(s->private);
+	struct zx_idm *idm = adapter->idm;
+	struct net_device *br;
+
+	seq_printf(s, "ctrl=%08x depths=%08x irq_status=%08x irq_mask=%08x tx_done=%08x rx_state=%08x %s\n",
+		   zx_idm_rr(idm, ZX_IDM_CTRL), zx_idm_rr(idm, ZX_IDM_DEPTHS),
+		   zx_idm_rr(idm, ZX_IDM_IRQ_STATUS), zx_idm_rr(idm, ZX_IDM_IRQ_MASK),
+		   zx_idm_rr(idm, ZX_IDM_TX_DONE), zx_idm_rr(idm, ZX_IDM_RX_STATE),
+		   idm->use_irq ? "irq" : "polling");
+	rcu_read_lock();
+	br = rcu_dereference(idm->br);
+	seq_printf(s, "bridge=%s flows=%u up_entries=%u\n", br ? br->name : "-",
+		   adapter->ppe_idm_flows, READ_ONCE(adapter->ppe_up_count));
+	rcu_read_unlock();
+	seq_printf(s, "rx=%llu rx_bytes=%llu rx_bad_len=%llu rx_nomem=%llu rx_nobr=%llu\n",
+		   idm->rx, idm->rx_bytes, idm->rx_bad_len, idm->rx_nomem, idm->rx_nobr);
+	seq_printf(s, "tx=%llu tx_done=%llu tx_full=%llu tx_err=%llu inflight=%u up_diverted=%llu\n",
+		   idm->tx, idm->tx_done, idm->tx_full, idm->tx_err, idm->tx_inflight,
+		   idm->up_diverted);
+	seq_printf(s, "irqs=%llu (linux irq %d) storms=%llu napi_thread=%s cpu %d\n",
+		   idm->irqs, idm->irq, idm->storms,
+		   idm->napi.thread ? idm->napi.thread->comm : "-",
+		   idm->napi.thread ? task_cpu(idm->napi.thread) : -1);
+	return 0;
+}
+
+void zx_idm_debugfs_init(struct zx_eth_adapter *adapter, struct dentry *dir)
+{
+	if (adapter->idm)
+		debugfs_create_devm_seqfile(adapter->dev, "idm", dir, zx_idm_show);
+}
+
+/* ---- setup ---------------------------------------------------------- */
+
+static int zx_idm_hw_init(struct zx_idm *idm)
+{
+	unsigned int i;
+	u32 v;
+
+	/* a previous init left its state behind (see the top of the file) */
+	if ((zx_idm_rr(idm, ZX_IDM_RX_STATE) >> 16) || zx_idm_rr(idm, ZX_IDM_RX_RING))
+		return -EBUSY;
+
+	idm->rxr = dma_alloc_coherent(idm->dev, (ZX_IDM_RX_N + ZX_IDM_TX_N) * 8,
+				      &idm->rxr_dma, GFP_KERNEL);
+	if (!idm->rxr)
+		return -ENOMEM;
+	idm->txr = idm->rxr + ZX_IDM_RX_N * 2;
+	idm->txr_dma = idm->rxr_dma + ZX_IDM_RX_N * 8;
+	for (i = 0; i < ZX_IDM_RX_N; i++)
+		if (zx_idm_rx_buf(idm, i, GFP_KERNEL))
+			goto err_bufs;
+
+	/* the stock pon_npp_idm_init() order */
+	zx_idm_wr(idm, ZX_IDM_IRQ_MASK, ZX_IDM_IRQ_ALL);
+	zx_idm_wr(idm, 0x18, 64);
+	zx_idm_wr(idm, 0x1c, 5000);
+	zx_idm_wr(idm, 0x10, 64);
+	zx_idm_wr(idm, ZX_IDM_CTRL, zx_idm_rr(idm, ZX_IDM_CTRL) | 0xf0000);
+	v = (zx_idm_rr(idm, ZX_IDM_CTRL) & ~0x0ff00000) | 0x02000000;
+	zx_idm_wr(idm, ZX_IDM_CTRL, v);
+	zx_idm_wr(idm, 0xc0, 0);
+	zx_idm_wr(idm, ZX_IDM_RX_RING, idm->rxr_dma);
+	zx_idm_wr(idm, ZX_IDM_TX_RING, idm->txr_dma);
+	dsb(st);
+	for (i = 0; i < ZX_IDM_RX_N; i++)
+		zx_idm_wr(idm, ZX_IDM_RX, 1 << 16);
+	zx_idm_wr(idm, ZX_IDM_DEPTHS, ZX_IDM_TX_N << 16 | ZX_IDM_RX_N);
+	return 0;
+
+err_bufs:
+	while (i--) {
+		dma_unmap_single(idm->dev, idm->rxbuf_dma[i], ZX_IDM_RX_MAX, DMA_FROM_DEVICE);
+		skb_free_frag(idm->rxbuf[i]);
+	}
+	dma_free_coherent(idm->dev, (ZX_IDM_RX_N + ZX_IDM_TX_N) * 8, idm->rxr, idm->rxr_dma);
+	return -ENOMEM;
+}
+
+/*
+ * Optional: without an "idm" child node, or if anything fails, the driver
+ * runs without it and flows to Wi-Fi stations stay on the CPU.
+ */
+int zx_idm_init(struct zx_eth_adapter *adapter)
+{
+	struct device *dev = adapter->dev;
+	struct platform_device *pdev;
+	struct zx_idm *idm;
+	int ret;
+
+	struct device_node *np __free(device_node) = of_get_child_by_name(dev->of_node, "idm");
+	if (!np || !of_device_is_available(np))
+		return 0;
+	if (!of_dma_is_coherent(np)) {
+		dev_warn(dev, "IDM: the node is not dma-coherent (no ACP window), not used\n");
+		return 0;
+	}
+
+	idm = devm_kzalloc(dev, sizeof(*idm), GFP_KERNEL);
+	if (!idm)
+		return -ENOMEM;
+	idm->adapter = adapter;
+	idm->regs = adapter->base + ZX_IDM_REGS;
+	spin_lock_init(&idm->tx_lock);
+
+	/* a device of its own: its DMA is coherent, the gmac's is not */
+	pdev = of_platform_device_create(np, NULL, dev);
+	if (!pdev)
+		return -ENOMEM;
+	idm->dev = &pdev->dev;
+	ret = of_dma_configure(idm->dev, np, true);
+	if (!ret)
+		ret = dma_set_mask_and_coherent(idm->dev, DMA_BIT_MASK(32));
+	if (ret)
+		goto err_pdev;
+
+	idm->napi_dev = alloc_netdev_dummy(0);
+	if (!idm->napi_dev) {
+		ret = -ENOMEM;
+		goto err_pdev;
+	}
+	ret = zx_idm_hw_init(idm);
+	if (ret) {
+		dev_warn(dev, "IDM: engine init failed (%d), not used\n", ret);
+		free_netdev(idm->napi_dev);
+		goto err_pdev;
+	}
+	netif_napi_add(idm->napi_dev, &idm->napi, zx_idm_poll);
+	napi_enable(&idm->napi);
+	if (zx_idm_napi_cpu >= 0 && zx_idm_napi_cpu < nr_cpu_ids &&
+	    !dev_set_threaded(idm->napi_dev, NETDEV_NAPI_THREADED_ENABLED) &&
+	    idm->napi.thread)
+		set_cpus_allowed_ptr(idm->napi.thread, cpumask_of(zx_idm_napi_cpu));
+
+	idm->irq = irq_of_parse_and_map(np, 0);
+	if (idm->irq > 0 && !request_irq(idm->irq, zx_idm_isr, 0, "zx-idm", idm)) {
+		idm->use_irq = true;
+		if (zx_idm_napi_cpu >= 0 && zx_idm_napi_cpu < nr_cpu_ids)
+			irq_set_affinity(idm->irq, cpumask_of(zx_idm_napi_cpu));
+		zx_idm_wr(idm, ZX_IDM_IRQ_MASK,
+			  zx_idm_rr(idm, ZX_IDM_IRQ_MASK) & ~ZX_IDM_IRQ_RX);
+	} else {
+		dev_warn(dev, "IDM: no interrupt, polling\n");
+	}
+	hrtimer_setup(&idm->timer, zx_idm_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	hrtimer_start(&idm->timer, us_to_ktime(idm->use_irq ? ZX_IDM_BACKSTOP_US :
+							      ZX_IDM_POLL_US),
+		      HRTIMER_MODE_REL);
+
+	/* replays NETDEV_REGISTER for the netdevs that exist already */
+	idm->nb.notifier_call = zx_idm_netdev_event;
+	if (register_netdevice_notifier(&idm->nb))
+		dev_warn(dev, "IDM: no netdev notifier, upstream stays on the CPU\n");
+
+	adapter->idm = idm;
+	dev_info(dev, "IDM: up, %s, ring %pad\n", idm->use_irq ? "interrupt" : "polling",
+		 &idm->rxr_dma);
+	return 0;
+
+err_pdev:
+	of_platform_device_destroy(&pdev->dev, NULL);
+	return ret;
+}
+
+/* reboot: nothing is steered to the IDM any more once the PPE is reset */
+void zx_idm_stop(struct zx_eth_adapter *adapter)
+{
+	struct zx_idm *idm = adapter->idm;
+
+	if (!idm)
+		return;
+	WRITE_ONCE(idm->stopped, true);
+	hrtimer_cancel(&idm->timer);
+	zx_idm_wr(idm, ZX_IDM_IRQ_MASK, ZX_IDM_IRQ_ALL);
+	if (idm->use_irq)
+		disable_irq(idm->irq);
+	napi_disable(&idm->napi);
+}

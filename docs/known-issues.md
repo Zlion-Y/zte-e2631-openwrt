@@ -74,12 +74,13 @@ points at something in the repository or at a measurement.
 
 - id: WIFI-FWD-THROUGHPUT
   severity: minor
-  status: improved
+  status: fixed
   surface: wi-fi
   symptom: routed WAN->Wi-Fi download on 5G HE80 was ~200 Mbit/s with both A9 cores saturated
-  verified: yes - AX211 5G HE80 on a local routed testbed, ~200 -> ~450 Mbit/s, 300 MB / 1 GiB sha256 identical to wired; cores no longer saturated
-  cause: not the mt76/mac80211 stack but non-coherent DMA cache maintenance - every MT7916 TX map/unmap and every gmac RX memcpy out of the non-cacheable BMU pool goes through the global L2C lock this SoC needs (CONFIG_CACHE_L2X0_IO_LOCK, patch 005). The vendor avoids it by running the radio DMA through the A9 ACP (coherent) and handing Wi-Fi flows to the NPP IDM.
-  workaround: none needed - the ACP coherent-DMA layer (DT dma-coherent + acp node + mach window, mt76 skips cache maintenance and outer_sync, gmac RX copies through a cacheable alias, sta_poll rate-limited) is on by default. See docs/wifi-accel.md. Steering station flows straight through the NPP IDM (closer to vendor, ~880 Mbit/s) is the next layer on top.
+  verified: yes on hardware (E2638 = E2631 board on v1.9.0, 2026-11-29, local routed testbed, AX211 5G HE80) - two layers measured in one image - the ACP coherent-DMA layer alone ~200 -> ~450 Mbit/s; adding the IDM direct path ~450 -> 848-867 Mbit/s 4-stream, 877 single-stream, both cores with idle headroom, 1 GiB sha256 identical to wired. IDM debugfs showed bridge=br-lan, flows offloaded, the upstream-ACK path active (up_diverted climbing), 4.8 M frames with zero rx_bad_len/nomem and no interrupt storm.
+  cause: not the mt76/mac80211 stack but non-coherent DMA cache maintenance - every MT7916 TX map/unmap and every gmac RX memcpy out of the non-cacheable BMU pool goes through the global L2C lock this SoC needs (CONFIG_CACHE_L2X0_IO_LOCK, patch 005); and the PPE hardware flowtable only accepts switch-port ingress, so Wi-Fi station flows were rejected and stayed on the CPU. The vendor avoids both by running the radio DMA through the A9 ACP (coherent) and handing the station flows to the NPP IDM.
+  workaround: none needed - on by default. Layer 1 (ACP coherent DMA: DT dma-coherent + acp node + mach window, mt76 skips cache maintenance and outer_sync, gmac RX copies through a cacheable alias, sta_poll rate-limited). Layer 2 (IDM: a flow whose egress is the LAN bridge - a Wi-Fi station - is NATed by the PPE and sent to bridge port 6 = IDM0, from where zx279128s-idm.c hands it straight to the bridge with no copy; the pure TCP ACKs of those flows are injected back through the IDM from an ingress hook on the Wi-Fi netdevs). Runtime A/B: zx279128s_eth params idm= and idm_up=; state in /sys/kernel/debug/92000000.ethernet/idm. See docs/wifi-accel.md.
+  note: IPv6 and non-ACK upstream data stay on the (now coherent) CPU path; the PPE flow table holds 128 entries, overflow falls back to software.
 - id: PPE-IPV6-TCP
   severity: major
   status: mitigated
