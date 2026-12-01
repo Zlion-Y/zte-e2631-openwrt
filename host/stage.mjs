@@ -42,7 +42,11 @@ for (const f of [FW, PKG]) if (!fs.existsSync(f)) { console.error(`missing ${f}`
 // The vendor telnet password is not in this repository; set it in the environment.
 if (!process.env.ZTE_TELNET_PW) { console.error('export ZTE_TELNET_PW first - the device telnet login needs it'); process.exit(2); }
 
-const files = { 'e2631-fwslot': path.resolve(FW), 'fw.bin': path.resolve(PKG) };
+// The device is the only intended client, but the server binds 0.0.0.0 so
+// anything on the LAN segment can reach the port; require a per-run token in
+// the path so a bare /e2631-fwslot or /fw.bin request can't pull the firmware.
+const token = crypto.randomBytes(16).toString('hex');
+const files = { [`${token}/e2631-fwslot`]: path.resolve(FW), [`${token}/fw.bin`]: path.resolve(PKG) };
 const logFile = 'out/stage-server.log';
 const srvLog = (s) => fs.appendFileSync(logFile, `${new Date().toISOString()} ${s}\n`);
 const server = http.createServer((req, res) => {
