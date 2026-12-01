@@ -1,10 +1,10 @@
 #!/bin/sh
 # sysupgrade platform glue for the E2631 slot image.
 #
-# Accepts the FACTORY-format package (the same .bin the vendor suprade.html
+# Accepts the FACTORY-format package (the same .bin the vendor supgrade.html
 # page takes); the sysupgrade .tar this tree also builds is rejected, because
-# a slot write must go through e2631-fwslot's bad-block-checked writer - the
-# layout cspboot selects by CRC depends on fixed offsets inside the slot.
+# a slot write must preserve the boot payload offsets used by cspboot and
+# Linux. e2631-fwslot can skip marked blocks outside those regions.
 #
 # v1.4 (checklist P0-0): the update rewrites the RUNNING slot in place.
 # Slot roles are not fixed on this board (cspboot boots "valid header +
@@ -71,15 +71,14 @@ platform_do_upgrade() {
 	# Re-check in ramfs too (covers paths that bypass the initial check),
 	# then rewrite the RUNNING slot through the guarded writer. The other
 	# slot - the vendor system, in whichever slot it lives - is never a
-	# target. A failed write leaves the running image intact and cspboot
-	# CRC-rejects a half-written slot on the next boot, falling back to the
-	# vendor slot.
+	# target. An interrupted or failed write can leave the running slot
+	# incomplete. The vendor slot remains available as the fallback.
 	if ! "$E2631_FWSLOT" upgrade-check; then
 		v "upgrade prerequisites not met - nothing was written"
 		exit 1
 	fi
 	if ! "$E2631_FWSLOT" upgrade "$1"; then
-		v "flash failed - the running image is unchanged"
+		v "flash failed - the OpenWrt slot may be incomplete; check the serial log before retrying"
 		exit 1
 	fi
 }

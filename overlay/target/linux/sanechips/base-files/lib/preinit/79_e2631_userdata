@@ -1,44 +1,59 @@
 #!/bin/sh
-# E2631: attach the userdata UBI before mount_root, so an already-formatted
-# extroot can be picked up.  Never formats, erases or creates volumes here.
-#
-# Measured on the box (2026-11-07, v1.9.0 first boots), two things this hook
-# has to do that its first version did not:
-#   - the "inside the chip" containment check compared the window against
-#     mtd0's size - but on this board mtd0 is a 1 MiB partition, not the
-#     128 MiB master, so the check could never pass and the hook silently
-#     bailed.  Dropped: the kernel cannot register a partition beyond the
-#     chip in the first place, and the twice-device-proven
-#     /sbin/e2631-userdata-init validates only the name and the offset
-#     behind both slots - this hook now does the same.
-#   - /dev in preinit is a plain tmpfs with no uevent consumer: after
-#     ubiattach the kernel has the device but /dev/ubi0_0 (the node the
-#     fstools probe globs for) does not exist yet - "cannot find device
-#     ubi0_0" three times, then the boot falls back to jffs2.  mknod both
-#     nodes from sysfs ourselves; major:minor is dynamic.
-# If no UBI is attachable the hook still exits silently - boot continues on
-# the internal overlay.
+# Attach userdata before fstools only when the internal overlay requests it.
+# UBI attach can schedule erases and rewrite metadata even before UBIFS mounts.
 
-e2631_userdata_mtd() {
-	# prints the mtd index of the userdata partition, nothing if absent
+e2631_mtd_index() {
+	local d
 	for d in /sys/class/mtd/mtd[0-9]*; do
 		[ -r "$d/name" ] || continue
-		[ "$(cat "$d/name")" = "userdata" ] || continue
+		[ "$(cat "$d/name")" = "$1" ] || continue
 		echo "${d##*/mtd}"
 		return 0
 	done
 	return 1
 }
 
+e2631_extroot_configured() {
+	local root="$1" config
+	# Match fstools' current and older JFFS2 fstab locations.
+	config="$root/upper/etc/config"
+	[ -r "$config/fstab" ] || config="$root/etc/config"
+	[ -r "$config/fstab" ] || return 1
+	[ "$(uci -c "$config" -q get fstab.e2631_extroot.enabled)" = 1 ] &&
+		[ "$(uci -c "$config" -q get fstab.e2631_extroot.device)" = /dev/ubi0_0 ] &&
+		[ "$(uci -c "$config" -q get fstab.e2631_extroot.target)" = /overlay ]
+}
+
+e2631_extroot_enabled() {
+	local rootidx node devnum cfgdir enabled=1
+	rootidx=$(e2631_mtd_index rootfs_data) || return 1
+	node="/dev/mtdblock$rootidx"
+	if [ ! -b "$node" ]; then
+		devnum=$(cat "/sys/class/block/mtdblock$rootidx/dev" 2>/dev/null) || return 1
+		mknod "$node" b "${devnum%%:*}" "${devnum##*:}" || return 1
+	fi
+	cfgdir=$(mktemp -d /tmp/e2631-extroot.XXXXXX) || return 1
+	if mount -t jffs2 -o ro,noatime "$node" "$cfgdir"; then
+		e2631_extroot_configured "$cfgdir" && enabled=0
+		umount "$cfgdir" || return 1
+	fi
+	rmdir "$cfgdir"
+	return "$enabled"
+}
+
 e2631_userdata_preinit() {
-	idx=$(e2631_userdata_mtd) || return 0
+	local idx base off size ubiattach n mm
+	idx=$(e2631_mtd_index userdata) || return 0
 	base=/sys/class/mtd/mtd$idx
 	off=$(cat "$base/offset" 2>/dev/null) || return 0
+	size=$(cat "$base/size" 2>/dev/null) || return 0
 
 	# the declared window must sit behind both 28 MiB image slots - anything
 	# else is a partition-table change we did not sanction, and the safest
 	# answer is to not touch it
-	[ "$off" -ge $((0x3f00000)) ] || return 0   # 0x3f00000: end of slot B
+	[ "$off" -eq $((0x3f00000)) ] || return 0   # 0x3f00000: end of slot B
+	[ "$size" -eq $((0x2f00000)) ] || return 0
+	e2631_extroot_enabled || return 0
 
 	if ! grep -qs "^$idx\$" /sys/class/ubi/ubi[0-9]*/mtd_num 2>/dev/null; then
 		ubiattach=$(command -v ubiattach || echo /usr/sbin/ubiattach)

@@ -168,9 +168,9 @@ do_apply() {
 	[ -n "$f" ] && [ -s "$f" ] || die "no package: run 'e2631-upgrade run', or 'apply <file.bin>'"
 	verify "$f" ""
 	log "settings are NOT saved by the update - download your backup first if you need it"
-	log "flashing slot 1 (the vendor slot is never touched)..."
+	log "flashing the running OpenWrt slot..."
 	if ! /sbin/sysupgrade "$f"; then
-		log "sysupgrade failed - the running image is unchanged"
+		log "sysupgrade failed - the OpenWrt slot may be incomplete; check the serial log before retrying"
 		exit 1
 	fi
 }

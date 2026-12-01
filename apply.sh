@@ -386,7 +386,10 @@ assert "overlay ppe.c carries the IPv6 trap fix" \
 assert "overlay ppe.c carries the PPPoE offload" \
 	grep -q 'case FLOW_ACTION_PPPOE_PUSH:' \
 	"$TREE/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-ppe.c"
-assert_one_line "overlay ppe.c stays a bounded diff (trap fix + FFE seam + PPPoE offload)" 210 25 \
+assert "overlay ppe.c carries the Wi-Fi IDM offload" \
+	grep -q 'zx_idm_flow_port(adapter,' \
+	"$TREE/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-ppe.c"
+assert_one_line "overlay ppe.c stays a bounded diff (trap fix + FFE seam + PPPoE and IDM offload)" 310 30 \
 	"target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-ppe.c"
 
 if [ "$APPLY_FAILED" != 0 ]; then

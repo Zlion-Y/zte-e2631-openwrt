@@ -1,13 +1,12 @@
 #!/bin/sh
-# Guarded, explicit initializer for the userdata UBI/UBIFS volume.
+# Initialize the userdata UBI/UBIFS volume.
 #
-#   e2631-userdata-init --plan    show every check and the exact commands
+#   e2631-userdata-init --plan    check the partition geometry
+#   e2631-userdata-init --auto    provision blank space or an empty UBI device
 #   E2631_CONFIRM=ERASE_USERDATA_PARTITION e2631-userdata-init --apply
 #
-# Destructive by design, but only after six checks pass and a per-run
-# environment confirmation names the operation.  After it succeeds, the
-# activation gate (/etc/init.d/e2631-userdata) picks the volume up on the
-# NEXT boot - nothing here mounts or activates anything.
+# Automatic setup formats blank space. Explicit erase requires per-run
+# confirmation. The activation gate migrates settings and enables extroot.
 #
 # Guard lineage: the checks and staged-abort structure come from tigaotg's
 # PR#1 prototype (nine isolated mock tests); this version resolves the
@@ -21,9 +20,15 @@ die() { echo "$FATAL $*"; exit 1; }
 die_noformat() { echo "$FATAL $* (nothing was written)"; exit 1; }
 
 MODE=${1:-}
-[ "$MODE" = "--plan" ] || [ "$MODE" = "--apply" ] || die "usage: $0 --plan | --apply (needs E2631_CONFIRM=ERASE_USERDATA_PARTITION)"
+case "$MODE" in
+	--plan|--auto|--apply) ;;
+	*) die "usage: $0 --plan | --auto | --apply (needs E2631_CONFIRM=ERASE_USERDATA_PARTITION)" ;;
+esac
 
 if [ "$(id -u)" != 0 ]; then die "must run as root"; fi
+if [ "$MODE" = --auto ] && ! grep -qs ' /rom squashfs ' /proc/mounts; then
+	die_noformat "automatic initialization requires a flash-backed OpenWrt boot"
+fi
 
 # 1. the partition, by name
 idx=""
@@ -37,8 +42,9 @@ base=/sys/class/mtd/mtd$idx
 off=$(cat "$base/offset") || die_noformat "cannot read $base/offset"
 size=$(cat "$base/size") || die_noformat "cannot read $base/size"
 
-# 2. it must be the 47 MiB window behind both image slots (>= 0x3f00000)
-[ "$off" -ge $((0x3f00000)) ] || die_noformat "mtd$idx starts at $off, expected >= 0x3f00000 - refusing to touch another layout"
+# 2. it must be the 47 MiB window directly behind both image slots
+[ "$off" -eq $((0x3f00000)) ] || die_noformat "mtd$idx starts at $off, expected 0x3f00000"
+[ "$size" -eq $((0x2f00000)) ] || die_noformat "mtd$idx size is $size, expected 47 MiB"
 
 # 3. not mounted, and no UBI currently attached to it
 grep -qs "^/dev/mtd$idx " /proc/mounts && die_noformat "mtd$idx is mounted"
@@ -52,57 +58,70 @@ done
 # 4. the block device exists
 [ -e "/dev/mtd$idx" ] || die_noformat "no /dev/mtd$idx node"
 
-# 5. the confirmation names the operation
-if [ "${E2631_CONFIRM:-}" != "ERASE_USERDATA_PARTITION" ]; then
-	die "set E2631_CONFIRM=ERASE_USERDATA_PARTITION to erase and format mtd$idx ($size bytes)"
-fi
-[ "$MODE" = "--apply" ] || { echo "PLAN: all checks passed; with --apply, mtd$idx would be ubiformat'ed, UBI0 attached and a 'userdata' volume created"; exit 0; }
+# 5. Only the explicit erase mode may format existing data.
+[ "$MODE" != "--plan" ] || { echo "PLAN: verified mtd$idx is the 47 MiB userdata partition"; exit 0; }
+state=$(e2631-fwslot userdata-state) || die_noformat "cannot inspect mtd$idx"
+format=1
+case "$MODE:$state" in
+	--auto:blank) ;;
+	--auto:ubi) format=0 ;;
+	--auto:*) die_noformat "cannot automatically initialize userdata ($state)" ;;
+	--apply:no-good-blocks) die_noformat "userdata has no usable erase blocks" ;;
+	--apply:*)
+		[ "${E2631_CONFIRM:-}" = ERASE_USERDATA_PARTITION ] ||
+			die_noformat "set E2631_CONFIRM=ERASE_USERDATA_PARTITION to erase and format mtd$idx"
+		if [ "$state" != blank ]; then
+			printf 'type ERASE_USERDATA_PARTITION to proceed: '
+			read -r answer
+			[ "$answer" = ERASE_USERDATA_PARTITION ] || die_noformat "interactive confirmation not given"
+		fi ;;
+esac
 
-# 6. the content is one of: erased, or already ours
-sum=$(sha256sum "/dev/mtd$idx" 2>/dev/null | cut -d' ' -f1) || die_noformat "cannot read /dev/mtd$idx"
-# first erase block all-0xFF? md5 of 4096 x 0xFF - od/hexdump do not exist in
-# this image's busybox, md5sum does
-allff=$(dd if="/dev/mtd$idx" bs=4096 count=1 2>/dev/null | md5sum | cut -c1-32)
-if [ "$allff" != "6ae59e64850377ee5470c854761551ea" ]; then
-	echo "NOTE: mtd$idx is not fully erased (sha256 $sum)."
-	echo "      Continuing destroys whatever a previous system left there."
-	echo "      The 2026-10 programmer-dump audit says nothing vendor-side has ever"
-	echo "      lived in this window, but verify on YOUR unit before proceeding."
-	printf 'type ERASE_USERDATA_PARTITION to proceed: '
-	read -r answer
-	[ "$answer" = "ERASE_USERDATA_PARTITION" ] || die_noformat "interactive confirmation not given"
+if [ "$format" = 1 ]; then
+	echo "APPLY: ubiformat /dev/mtd$idx -y -q"
+	ubiformat "/dev/mtd$idx" -y -q || die "ubiformat failed; userdata may be partially formatted"
 fi
-
-echo "APPLY: ubiformat /dev/mtd$idx -y"
-ubiformat "/dev/mtd$idx" -y || die_noformat "ubiformat failed at an early stage - see above"
 echo "APPLY: ubiattach -d 0 /dev/ubi_ctrl -m $idx"
-ubiattach -d 0 /dev/ubi_ctrl -m "$idx" || die_noformat "ubiformat succeeded but ubiattach failed; run it by hand before rebooting"
-echo "APPLY: ubimkvol /dev/ubi0 -N userdata -m"
-ubimkvol /dev/ubi0 -N userdata -m || { ubidetach -d 0 2>/dev/null; die_noformat "ubimkvol failed; UBI0 detached again"; }
-
-# Finish the format HERE, under the user's explicit confirmation, instead of
-# leaving a blank volume for some later mount to trip over.  A read-write
-# mount of an empty volume is what creates the UBIFS superblock
-# (create_default_filesystem); doing it in this script keeps that behaviour
-# out of the boot path entirely.
-mkdir -p /tmp/e2631-udfmt
-echo "APPLY: mount -t ubifs /dev/ubi0_0 /tmp/e2631-udfmt  (creates the filesystem)"
-if ! mount -t ubifs /dev/ubi0_0 /tmp/e2631-udfmt; then
-	umount /tmp/e2631-udfmt 2>/dev/null
-	die_noformat "the formatting mount failed - the volume exists but is blank; re-run this script after investigating"
+ubiattach -d 0 /dev/ubi_ctrl -m "$idx" || die "cannot attach userdata UBI"
+attached=1
+mnt=""
+cleanup() {
+	if [ -n "$mnt" ]; then
+		umount "$mnt" 2>/dev/null
+		rmdir "$mnt" 2>/dev/null
+	fi
+	[ "$attached" = 0 ] || ubidetach -d 0 2>/dev/null
+}
+trap cleanup EXIT
+[ "$(cat /sys/class/ubi/ubi0/mtd_num)" = "$idx" ] || die "UBI0 mapped to an unexpected MTD"
+volumes=$(cat /sys/class/ubi/ubi0/volumes_count) || die "cannot read UBI0 volume count"
+if [ "$volumes" != 0 ]; then
+	if [ "$format" = 0 ] && [ "$(cat /sys/class/ubi/ubi0_0/name 2>/dev/null)" = userdata ] &&
+	   [ "$(dd if=/dev/ubi0_0 bs=4 count=1 2>/dev/null | md5sum | cut -c1-32)" = 570471baa3a367a44fa9baef107a7216 ]; then
+		attached=0
+		exit 0
+	fi
+	die "UBI already contains volumes without a verified userdata filesystem"
 fi
-umount /tmp/e2631-udfmt
-rmdir /tmp/e2631-udfmt
+echo "APPLY: ubimkvol /dev/ubi0 -n 0 -N userdata -m"
+ubimkvol /dev/ubi0 -n 0 -N userdata -m || die "cannot create the userdata volume"
+
+# Only mount a volume we just created. UBIFS writes its superblock on the
+# first read-write mount of an empty volume.
+mnt=$(mktemp -d /tmp/e2631-udfmt.XXXXXX) || die "cannot create a temporary mountpoint"
+echo "APPLY: mount -t ubifs /dev/ubi0_0 $mnt  (creates the filesystem)"
+mount -t ubifs /dev/ubi0_0 "$mnt" || die "cannot initialize UBIFS on the new userdata volume"
+umount "$mnt" || die "cannot unmount the initialized volume"
+rmdir "$mnt"
+mnt=""
 
 if [ "$(dd if=/dev/ubi0_0 bs=4 count=1 2>/dev/null | md5sum | cut -c1-32)" != "570471baa3a367a44fa9baef107a7216" ]; then
-	die_noformat "volume formatted but the UBIFS superblock is not readable back"
+	die "volume formatted but the UBIFS superblock could not be read back"
 fi
+attached=0
 
 cat <<EOF
-DONE: the 47 MiB userdata volume is formatted and verified.
-      Reboot: preinit attaches it, the activation gate sees the superblock
-      and enables the extroot fstab entry, and from the boot after that
-      /overlay lives on this volume (~35 MiB writable instead of ~8 MiB).
-      No configuration is migrated automatically - the internal overlay
-      keeps working as the fallback either way.
+DONE: the 47 MiB userdata partition is formatted and its UBIFS verified.
+      To migrate the settings and enable extroot, run
+      /etc/init.d/e2631-userdata start before rebooting.
 EOF

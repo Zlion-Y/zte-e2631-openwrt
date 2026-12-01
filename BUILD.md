@@ -163,9 +163,9 @@ touched. This also works from failsafe, because the tool only needs `/dev/mtd*` 
 slot partitions from the dtb. There is no `sysupgrade` path that overwrites the vendor
 slot, by design.
 
-**After first boot.** The image comes up with `br-lan` at `192.168.1.1/24` serving DHCP
-(measured on the console: `lan1: Link is Up - 1Gbps/Full`, then `ssh root@192.168.1.1`,
-LuCI on `http://192.168.1.1/`, Argon theme). The WAN port and the three LAN ports are
+**After first boot.** The image comes up with `br-lan` at `192.168.50.1/24` serving DHCP.
+Connect to a LAN port, then open LuCI at `http://192.168.50.1/` or run
+`ssh root@192.168.50.1`. The WAN port and the three LAN ports are
 one WAN + `lan1 lan2 lan3`, all four on the SoC's internal PHYs.
 
 ## 7. When the build itself is the problem

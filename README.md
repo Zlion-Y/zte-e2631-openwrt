@@ -13,7 +13,7 @@
 | 千兆交换 | 4×内部 GbE PHY（ZX5201，eth0-3 独立 netdev） | `zx279128s-eth`（内建） | ✅ |
 | 硬件转发 | PPE 分类器/修改器（0x92000000）+ NPP/IDM/TM 引擎 | `zx279128s-ppe` + nft flowtable | ✅ IPv4 |
 | 无线 | MT7916AN + MT7976DN（Filogic 630，DBDC 2×2） | mt7915e（mt76）+ 原厂 caldata | ✅ |
-| Flash | SPI-NAND 128 MiB（HYF1GQ4UTACAE，2 KiB 页 / 128 KiB 块） | mtk-spi + spi-nand | ✅ |
+| Flash | SPI-NAND 128 MiB（2 KiB 页 / 128 KiB 块，多个芯片批次） | `spi-zx` + `spi-nand`，按 JEDEC ID 探测 | 见[闪存批次](docs/known-issues.md#spi-nand-part-coverage) |
 | PCIe | Gen1 x1（挂 MT7916） | `zx279128s-pcie` | ✅ |
 | UART | PL011 ×2 @115200n8 | pl011 | ✅ |
 | LED | 三色：`red/green/blue:status`（active-low） | gpio-leds + `e2631-leds` | ✅ |
@@ -34,7 +34,7 @@
 | 硬件流卸载（IPv6） | ❌ | 走 CPU 软件路径（PPE 激活时 IPv6 trap 恒开保证正确性） |
 | Wi-Fi 双频 AP | ✅ | 2.4G = HE40（ch1）/ 5G = HE80（ch36）；RF 校准为原厂 caldata 全量透传 |
 | Wi-Fi 硬件加速 | ✅ | 一致性 DMA 层（ACP + mt76 + gmac RX 可缓存拷贝）之上，再经 NPP 的 IDM 把 Wi-Fi 站点流硬件直通（复刻原厂通路）：PPE 硬件 NAT → IDM 零拷贝 → 网桥 → mt76，上行纯 ACK 也经 IDM 卸载。5G 路由转发 ~200 → ~880 Mbit/s、单流 ~890，CPU 有余量，sha256 一致。见 [docs/wifi-accel.md](docs/wifi-accel.md) |
-| 47 MiB userdata 扩展存储 | ✅ | 首启自动采纳（格式化+迁移+启用），重启后接管 ~35 MiB UBIFS；配置零丢失 |
+| 47 MiB userdata 扩展存储 | ⚠️ | 首启自动初始化空白分区，下次启动启用 UBIFS；失败时继续使用内置 JFFS2 |
 | LuCI 中文后台（Argon） | ✅ | 板卡页：槽位表 / 在线升级 / WAN 口选择 / 备份 |
 | WAN 侧调试访问 | ✅ | WAN 区放行私网段 22/80/443（**首启无密码，先设密码**） |
 | 在线更新 | ✅ | GitHub Release 检查 + 下载，SHA256 强制校验，按数字比较版本 |

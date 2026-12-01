@@ -300,24 +300,76 @@ static uint64_t slot_ofs(struct mtd *m, uint64_t ofs)
 	return m->base + ofs;
 }
 
-static bool mtd_bad(struct mtd *m, uint64_t ofs)
+static int mtd_bad_status(struct mtd *m, uint64_t ofs)
 {
 	long long o = slot_ofs(m, ofs);
 
-	return ioctl(m->fd, MEMGETBADBLOCK, &o) > 0;
+	return ioctl(m->fd, MEMGETBADBLOCK, &o);
 }
 
-/*
- * Both cspboot and the kernel locate the payload by skipping the blocks the
- * bad block table lists, so a block that cannot be written has to be listed
- * there, or everything behind it would be read from the wrong place.
- */
-static void mtd_mark_bad(struct mtd *m, uint64_t ofs)
+static bool mtd_bad(struct mtd *m, uint64_t ofs)
 {
-	long long o = slot_ofs(m, ofs);
+	return mtd_bad_status(m, ofs) > 0;
+}
 
-	if (ioctl(m->fd, MEMSETBADBLOCK, &o) < 0)
-		perror("  could not mark the block bad");
+static bool erased_bytes(const uint8_t *data, size_t len)
+{
+	for (size_t i = 0; i < len; i++)
+		if (data[i] != 0xff)
+			return false;
+	return true;
+}
+
+static bool ubi_ec_header(const uint8_t *data)
+{
+	uint32_t stored = (uint32_t)data[60] << 24 | (uint32_t)data[61] << 16 |
+			  (uint32_t)data[62] << 8 | data[63];
+
+	return !memcmp(data, "UBI#", 4) && data[4] == 1 &&
+	       crc32_update(0xffffffffu, data, 60) == stored;
+}
+
+static const char *userdata_state(struct mtd *m)
+{
+	uint32_t bs = m->info.erasesize;
+	const char *state = "no-good-blocks";
+	uint8_t *buf = malloc(bs);
+
+	if (!buf)
+		die("out of memory");
+	for (uint64_t ofs = 0; ofs < m->span; ofs += bs) {
+		int bad = mtd_bad_status(m, ofs);
+
+		if (bad < 0)
+			die("cannot read userdata bad-block status");
+		if (bad)
+			continue;
+		if (pread(m->fd, buf, bs, slot_ofs(m, ofs)) != (ssize_t)bs)
+			die("cannot read userdata erase block");
+		state = "blank";
+		if (!erased_bytes(buf, bs)) {
+			state = ubi_ec_header(buf) ? "ubi" : "other";
+			break;
+		}
+	}
+	free(buf);
+	return state;
+}
+
+static int cmd_userdata_state(void)
+{
+	int idx = mtd_find_by_label("userdata");
+	struct mtd m;
+
+	if (idx < 0 || mtd_sysfs_u(idx, "offset") != 0x03f00000)
+		errno = ENODEV, die("missing E2631 userdata partition");
+	mtd_open(&m, idx, false);
+	if (m.span != 0x02f00000 || m.info.erasesize < 64 ||
+	    m.span % m.info.erasesize)
+		errno = EINVAL, die("invalid E2631 userdata geometry");
+	puts(userdata_state(&m));
+	close(m.fd);
+	return 0;
 }
 
 static int mtd_erase(struct mtd *m, uint64_t ofs)
@@ -540,7 +592,7 @@ static const char *slot_verify(struct mtd *m, const uint8_t *hdr)
 	uint32_t koff = rd32(hdr, H_KERNEL_FILEOFS);
 	uint32_t foff = rd32(hdr, H_FS_FILEOFS);
 	uint64_t kstart = UBOOT_SIZE + KERNEL_MAGIC_SIZE;
-	uint64_t pos = 0, ofs = 0;
+	uint64_t pos = 0, ofs = 0, verify_len = 0;
 	const char *bad = NULL;
 	struct region r[2];
 	uint8_t *buf;
@@ -561,21 +613,32 @@ static const char *slot_verify(struct mtd *m, const uint8_t *hdr)
 			       rd32(hdr, H_FS_CRC), 0xffffffffu };
 	if (body_len > m->span)
 		return "bad firmware layout";
-	for (int i = 0; i < 2; i++)
-		if (r[i].start + r[i].len > body_len)
+	for (int i = 0; i < 2; i++) {
+		uint64_t end = r[i].start + r[i].len;
+
+		if (end > body_len)
 			return "bad firmware layout";
+		if (end > verify_len)
+			verify_len = end;
+	}
 
 	buf = malloc(bs);
 	if (!buf)
 		return "out of memory";
-	while (pos < body_len) {
-		size_t n = body_len - pos < bs ? body_len - pos : bs;
+	while (pos < verify_len) {
+		size_t n = verify_len - pos < bs ? verify_len - pos : bs;
+		int status;
 
 		if (ofs + bs > m->span) {
 			bad = "payload runs past the end of the slot";
 			break;
 		}
-		if (mtd_bad(m, ofs)) {
+		status = mtd_bad_status(m, ofs);
+		if (status < 0) {
+			bad = "bad-block status read error";
+			break;
+		}
+		if (status) {
 			ofs += bs;
 			continue;
 		}
@@ -662,29 +725,29 @@ static void package_load(struct package *p, const char *path)
 		errno = EINVAL, die("rootfs CRC mismatch");
 }
 
-static uint64_t write_block(struct mtd *m, uint64_t ofs, const uint8_t *buf)
+static int write_block(struct mtd *m, uint64_t ofs, const uint8_t *buf,
+		       uint8_t *readback)
 {
 	uint32_t bs = m->info.erasesize;
+	long long offset = slot_ofs(m, ofs);
+	ssize_t written;
 
-	while (ofs < m->span) {
-		if (mtd_bad(m, ofs)) {
-			fprintf(stderr, "  skip bad block at %#llx\n",
-				(unsigned long long)ofs);
-			ofs += bs;
-			continue;
-		}
-		if (lseek(m->fd, slot_ofs(m, ofs), SEEK_SET) < 0 ||
-		    write(m->fd, buf, bs) != (ssize_t)bs) {
-			fprintf(stderr, "  write failed at %#llx, marking the block bad\n",
-				(unsigned long long)ofs);
-			mtd_mark_bad(m, ofs);
-			ofs += bs;
-			continue;
-		}
-		return ofs + bs;
+	/* The caller has already erased the required blocks. */
+	if (lseek(m->fd, offset, SEEK_SET) < 0)
+		return -1;
+	written = write(m->fd, buf, bs);
+	if (written != (ssize_t)bs) {
+		if (written >= 0)
+			errno = EIO;
+		fprintf(stderr, "write failed at slot offset %#llx\n", (unsigned long long)ofs);
+		return -1;
 	}
-	errno = ENOSPC;
-	die("ran out of good blocks");
+	if (pread(m->fd, readback, bs, offset) != (ssize_t)bs ||
+	    memcmp(buf, readback, bs)) {
+		errno = EIO;
+		fprintf(stderr, "readback failed at slot offset %#llx\n", (unsigned long long)ofs);
+		return -1;
+	}
 	return 0;
 }
 
@@ -693,17 +756,106 @@ static uint64_t write_block(struct mtd *m, uint64_t ofs, const uint8_t *buf)
  * older firmware left behind would otherwise still look valid to cspboot and
  * take precedence over the new one.
  */
-static void erase_slot(struct mtd *m)
+static void check_slot_block(struct mtd *m, uint64_t ofs)
+{
+	int status = mtd_bad_status(m, ofs);
+
+	if (status < 0)
+		die("cannot read required slot block status");
+	if (status) {
+		fprintf(stderr, "bad block at required slot offset %#llx\n",
+			(unsigned long long)ofs);
+		errno = ENOSPC;
+		die("firmware cannot be written at the boot offsets");
+	}
+}
+
+static void erase_slot(struct mtd *m, uint64_t required, uint64_t header_ofs)
 {
 	uint32_t bs = m->info.erasesize;
+	long header = slot_scan(m, NULL);
+
+	/* Clear the existing selector before changing any part of its body. */
+	if (header >= 0 && mtd_erase(m, header) < 0)
+		die("could not erase the previous version header");
 
 	for (uint64_t ofs = 0; ofs < m->span; ofs += bs) {
-		if (mtd_bad(m, ofs))
+		if (header >= 0 && ofs == (uint64_t)header)
 			continue;
-		if (mtd_erase(m, ofs) < 0)
-			fprintf(stderr, "  erase failed at %#llx\n",
+		if (!mtd_erase(m, ofs))
+			continue;
+		if (errno == EIO && mtd_bad_status(m, ofs) > 0) {
+			if (ofs < required || ofs == header_ofs) {
+				fprintf(stderr, "bad block at required slot offset %#llx\n",
+					(unsigned long long)ofs);
+				errno = ENOSPC;
+				die("firmware cannot be written at the boot offsets");
+			}
+			fprintf(stderr, "skipping bad block at unused slot offset %#llx\n",
 				(unsigned long long)ofs);
+			continue;
+		}
+		fprintf(stderr, "erase failed at slot offset %#llx\n", (unsigned long long)ofs);
+		die("firmware erase stopped");
 	}
+}
+
+static void write_slot_image(struct mtd *m, const struct package *p, const uint8_t *hdr)
+{
+	uint32_t bs = m->info.erasesize;
+	uint64_t ofs = 0;
+	uint64_t header_ofs = ((uint64_t)p->body_len + bs - 1) / bs * bs;
+	uint64_t kernel_end = KERNEL_MAGIC_SIZE + (uint64_t)rd32(hdr, H_KERNEL_SIZE);
+	uint32_t koff = rd32(hdr, H_KERNEL_FILEOFS), foff = rd32(hdr, H_FS_FILEOFS);
+	uint64_t rootfs_end = KERNEL_MAGIC_SIZE + (uint64_t)(foff - koff) + rd32(hdr, H_FS_SIZE);
+	uint64_t required = kernel_end > rootfs_end ? kernel_end : rootfs_end;
+	uint64_t content_len = p->body_len;
+	uint8_t *blk = malloc((size_t)bs * 2);
+	uint8_t *readback;
+	const char *why;
+
+	if (foff < koff || required > content_len)
+		errno = EINVAL, die("invalid firmware extent");
+	while (content_len > required && p->body[content_len - 1] == 0xff)
+		content_len--;
+	if (!blk)
+		die("out of memory");
+	readback = blk + bs;
+	/* A known bad block in the boot path must leave the old image intact. */
+	for (uint64_t pos = 0; pos < content_len; pos += bs)
+		check_slot_block(m, pos);
+	check_slot_block(m, header_ofs);
+	erase_slot(m, content_len, header_ofs);
+	for (; ofs < content_len; ofs += bs) {
+		const uint8_t *chunk = p->body + ofs;
+		size_t n = content_len - ofs < bs ? content_len - ofs : bs;
+
+		if (n < bs) {
+			memset(blk, 0xff, bs);
+			memcpy(blk, chunk, n);
+			chunk = blk;
+		}
+		if (write_block(m, ofs, chunk, readback) < 0)
+			die("firmware write stopped");
+	}
+
+	/* Verify the body as cspboot will read it before publishing the header. */
+	why = slot_verify(m, hdr);
+	if (why) {
+		fprintf(stderr, "e2631-fwslot: body verification failed (%s)\n", why);
+		exit(1);
+	}
+
+	memset(blk, 0xff, bs);
+	memcpy(blk, hdr, VER_HDR_SIZE);
+	if (write_block(m, header_ofs, blk, readback) < 0) {
+		/* A partial write may still have published a valid 512-byte header. */
+		if (mtd_erase(m, header_ofs) < 0)
+			perror("could not clear the failed version header");
+		errno = EIO;
+		die("version header write stopped");
+	}
+	free(blk);
 }
 
 /* Rewrite one slot header with a new serial: erase the block, write it whole.
@@ -991,9 +1143,11 @@ static void backup_slot_head(struct mtd *m, int slot, uint32_t serial)
 		die("out of memory");
 	memset(buf, 0xff, left);
 	for (uint64_t ofs = 0; ofs < left; ofs += bs) {
-		if (!mtd_bad(m, ofs))
-			pread(m->fd, buf + ofs, bs < left - ofs ? bs : left - ofs,
-			      slot_ofs(m, ofs));	/* read errors leave 0xff */
+		size_t len = bs < left - ofs ? bs : left - ofs;
+
+		if (!mtd_bad(m, ofs) &&
+		    pread(m->fd, buf + ofs, len, slot_ofs(m, ofs)) != (ssize_t)len)
+			die("could not read the slot head for backup");
 	}
 	f = fopen(tmp, "wb");
 	if (!f)
@@ -1021,10 +1175,6 @@ static int cmd_write(const char *path, bool inplace, int want_slot,
 	struct mtd m;
 	uint8_t hdr[VER_HDR_SIZE];
 	uint32_t bs, serial;
-	uint64_t ofs, left;
-	const uint8_t *src;
-	uint8_t *blk;
-	long hpos;
 	const char *why;
 
 	package_load(&p, path);
@@ -1056,8 +1206,10 @@ static int cmd_write(const char *path, bool inplace, int want_slot,
 	 * Judge the target (install) or the fallback (upgrade) by CONTENT before
 	 * touching anything - slot roles are not fixed on this board.
 	 */
-	slot_state_read(target_slot, &states[target_slot]);
-	slot_state_read(other_slot, &states[other_slot]);
+	if (inplace)
+		slot_state_read(other_slot, &states[other_slot]);
+	else
+		slot_state_read(target_slot, &states[target_slot]);
 	why = inplace ? upgrade_guard(&states[other_slot], no_fallback_check)
 		      : install_guard(&states[target_slot], replace);
 	if (why) {
@@ -1073,25 +1225,8 @@ static int cmd_write(const char *path, bool inplace, int want_slot,
 
 	idx = slot_open_or_die(&m, target_slot, true);
 	bs = m.info.erasesize;
-	if (p.body_len > m.span - bs)
+	if (bs < VER_HDR_SIZE || m.span % bs || m.span < bs || p.body_len > m.span - bs)
 		errno = ENOSPC, die("package larger than the slot");
-
-	/*
-	 * The board partition table puts the root filesystem and the version
-	 * header on fixed offsets inside the slot. Blocks are skipped while
-	 * writing, so a single bad block in that range would move both away
-	 * from where the kernel looks for them. Check before erasing: the
-	 * factory bad block table is content independent, so this is valid
-	 * while the slot still holds the vendor image.
-	 */
-	for (uint64_t o = 0, need = (p.body_len + bs) / bs * bs; o < need; o += bs)
-		if (mtd_bad(&m, o)) {
-			fprintf(stderr,
-				"e2631-fwslot: slot %d has a bad erase block at %#llx, inside the "
-				"area the fixed partition offsets rely on; refusing to write\n",
-				target_slot, (unsigned long long)o);
-			return 1;
-		}
 
 	/*
 	 * Replacing another system: park its head on userdata first - after the
@@ -1104,10 +1239,6 @@ static int cmd_write(const char *path, bool inplace, int want_slot,
 			serial = rd32(states[target_slot].hdr, H_SERIAL);
 		backup_slot_head(&m, target_slot, serial);
 	}
-
-	blk = malloc(bs);
-	if (!blk)
-		die("out of memory");
 
 	serial = max_serial() + 1;
 	/*
@@ -1128,54 +1259,7 @@ static int cmd_write(const char *path, bool inplace, int want_slot,
 		target_slot, idx, inplace ? "in-place upgrade" : "install",
 		serial, p.body_len);
 
-	erase_slot(&m);
-
-	ofs = 0;
-	left = p.body_len;
-	src = p.body;
-	while (left) {
-		const uint8_t *chunk = src;
-		size_t n = left < bs ? left : bs;
-
-		if (n < bs) {
-			memset(blk, 0xff, bs);
-			memcpy(blk, src, n);
-			chunk = blk;
-		}
-		ofs = write_block(&m, ofs, chunk);
-		left -= n;
-		src += bs;
-	}
-
-	/* The version header goes in the next good block after the body. */
-	memset(blk, 0xff, bs);
-	memcpy(blk, hdr, VER_HDR_SIZE);
-	ofs = write_block(&m, ofs, blk);
-
-	/*
-	 * Read the slot back the way cspboot will: the header first, then the
-	 * kernel and root filesystem extents it records.  A mismatch means the
-	 * flash does not hold what we wrote, so this slot must not become the
-	 * one the bootloader picks: erase its header and leave the other slot
-	 * in charge, rather than point the boot at a broken image.
-	 */
-	hpos = slot_scan(&m, &serial);
-	why = "no readable version header";
-	if (hpos >= 0) {
-		mtd_read(&m, hpos, blk, VER_HDR_SIZE);
-		why = slot_verify(&m, blk);
-	}
-	if (why) {
-		if (hpos >= 0)
-			mtd_erase(&m, hpos);
-		fprintf(stderr,
-			"e2631-fwslot: slot %d does not read back (%s); its header is "
-			"erased, so the boot stays on slot %d\n",
-			target_slot, why, other_slot);
-		exit(1);
-	}
-
-	free(blk);
+	write_slot_image(&m, &p, hdr);
 	close(m.fd);
 	free(p.data);
 	printf("ok: slot %d now holds serial %u; reboot to run it\n",
@@ -1354,6 +1438,8 @@ static int cmd_info(bool json)
 int main(int argc, char **argv)
 {
 	crc_init();
+	if (argc == 2 && !strcmp(argv[1], "userdata-state"))
+		return cmd_userdata_state();
 	if (argc == 3 && !strcmp(argv[1], "check"))
 		return cmd_check(argv[2]);
 	if (argc == 2 && !strcmp(argv[1], "upgrade-check"))
@@ -1419,6 +1505,7 @@ int main(int argc, char **argv)
 		"       e2631-fwslot switch                verify the other slot and make it the next boot\n"
 		"       e2631-fwslot boot <0|1>            same, naming the slot explicitly\n"
 		"       e2631-fwslot info [-j]             show both slots, -j as JSON\n"
+		"       e2631-fwslot userdata-state       inspect the 47 MiB userdata partition\n"
 		"\n"
 		"Slot roles are decided by the version-header serial, not the slot\n"
 		"number: cspboot starts the valid slot with the higher serial and\n"

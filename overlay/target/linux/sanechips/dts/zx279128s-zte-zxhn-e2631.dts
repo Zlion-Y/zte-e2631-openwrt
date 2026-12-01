@@ -363,6 +363,8 @@
 		spi-max-frequency = <50000000>;
 		spi-rx-bus-width = <2>;
 		spi-tx-bus-width = <1>;
+		/* Keep any newly failed userdata blocks in the RAM table only. */
+		zte,volatile-bad-block-range = <0x03f00000 0x02f00000>;
 
 		/* HYF1GQ4UTACAE: 128 MiB, 2 KiB pages, 128 KiB erase blocks */
 		partitions {
@@ -491,9 +493,8 @@
 			 * accident. Making "rootfs" reach it instead would put the version
 			 * header inside the overlay.
 			 *
-			 * Those fixed addresses hold only while no erase block of
-			 * [slot start, +0x1400000) is bad; e2631-fwslot checks that and
-			 * refuses to write when it is not.
+			 * e2631-fwslot preserves these offsets and can skip marked
+			 * blocks outside the checked payload and version header.
 			 */
 			partition@700000 {
 				label = "slot0";

@@ -1,20 +1,13 @@
 #!/bin/sh /etc/rc.common
 # Extroot activation gate for the 47 MiB userdata partition.
 #
-# v1.9 default-adopt behaviour:
+# Extroot activation:
 #   - a formatted volume is enabled for extroot immediately, and the current
 #     internal-overlay configuration is COPIED onto it first, so the switch
 #     does not orphan the router's settings (the v1.8 behaviour enabled an
 #     empty volume and the config stayed behind on the jffs2 overlay);
-#   - an UNFORMATTED volume is adopted automatically: the gate runs
-#     /sbin/e2631-userdata-init --apply (which re-verifies the partition
-#     name, the 47 MiB window behind both slots and the size itself), then
-#     migrates and enables in the same boot.  The interactive confirmation
-#     that init demands is provided by this gate - the checks it guards are
-#     the gate's own: partition found by name, offset >= 0x3f00000, and
-#     "a formatted volume is never re-formatted".
-#   - opt-out: `uci set e2631.storage.autoadopt='0'; uci commit e2631`
-#     restores the v1.8 behaviour (everything stays manual).
+#   - with autoadopt=1 the initializer provisions blank userdata or an empty
+#     UBI device, then this gate migrates and enables verified UBIFS.
 #
 # The ROM fstab ships with the extroot mount DISABLED, because a read-write
 # mount of an unformatted UBI volume would auto-format it (UBIFS
@@ -22,7 +15,7 @@
 # the mount on, and it does so only when the volume carries a real UBIFS
 # superblock:
 #
-#   gate (this script, START=11): format-if-blank, migrate, enable;
+#   gate (this script, after mount_root done): initialize, migrate, enable;
 #   next boot 79_e2631_userdata   attaches the UBI device in preinit and
 #                                 block mounts the volume as /overlay.
 #
@@ -31,7 +24,8 @@
 # and replaces start() with a wrapper that does nothing (this script never opens
 # a procd instance) - the gate silently never ran. Unset = start() runs.
 
-START=11
+# S95done can switch the first boot from tmpfs to the internal JFFS2 overlay.
+START=96
 
 vol_device() {
 	idx=""
@@ -57,35 +51,40 @@ ubifs_formatted() {
 active() { grep -qs ' /overlay .*ubifs' /proc/mounts; }
 
 autoadopt() {
-	# explicit opt-out, checked every run so it can be toggled at runtime
-	[ "$(uci -q get e2631.storage.autoadopt)" = "0" ] && return 1
-	return 0
+	[ "$(uci -q get e2631.storage.autoadopt)" = "1" ]
 }
 
-migrate_and_enable() {
-	dev=$(vol_device) || return 1
-	mkdir -p /tmp/e2631-adopt
-	if mount -t ubifs "$dev" /tmp/e2631-adopt; then
-		if [ -d /overlay/upper ] && [ ! -e /tmp/e2631-adopt/upper ]; then
-			# copy the live internal-overlay configuration onto the
-			# volume so enabling extroot does not orphan it
-			tar -C /overlay -cf - . 2>/dev/null | tar -C /tmp/e2631-adopt -xf -
-			echo "e2631-userdata: configuration migrated to the userdata volume" > /dev/kmsg
-		fi
-		umount /tmp/e2631-adopt
-		rmdir /tmp/e2631-adopt
-		uci set fstab.e2631_extroot.enabled='1'
-		uci commit fstab
-		echo "e2631-userdata: extroot enabled - /overlay moves to the 47 MiB volume on the NEXT boot" > /dev/kmsg
-		return 0
+migrate_and_enable() (
+	dev=$(vol_device) || exit 1
+	mnt=$(mktemp -d /tmp/e2631-adopt.XXXXXX) || exit 1
+	stage=""
+	trap '[ -z "$stage" ] || rm -rf "$stage"; umount "$mnt" 2>/dev/null; rmdir "$mnt"' EXIT
+	mount -t ubifs "$dev" "$mnt" || exit 1
+	if [ -d /overlay/upper ] && [ ! -e "$mnt/upper" ]; then
+		# Publish the migrated upper directory only after both tar commands
+		# finish, so a failed copy can be retried before extroot is enabled.
+		stage=$(mktemp -d "$mnt/.e2631-migrate.XXXXXX") || exit 1
+		set -o pipefail
+		tar -C /overlay -cf - upper | tar -C "$stage" -xf - || exit 1
+		mv "$stage/upper" "$mnt/upper" || exit 1
+		rmdir "$stage" || exit 1
+		stage=""
+		echo "e2631-userdata: configuration migrated to the userdata volume" > /dev/kmsg
 	fi
-	rmdir /tmp/e2631-adopt 2>/dev/null
-	return 1
-}
+	umount "$mnt" || exit 1
+	rmdir "$mnt"
+	trap - EXIT
+	uci set fstab.e2631_extroot.enabled='1' && uci commit fstab || exit 1
+	echo "e2631-userdata: extroot enabled - /overlay moves to the 47 MiB volume on the NEXT boot" > /dev/kmsg
+)
 
 start() {
 	if active; then
 		echo "e2631-userdata: extroot is the live /overlay" > /dev/kmsg
+		return 0
+	fi
+	if ! grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts; then
+		echo "e2631-userdata: persistent internal overlay is unavailable; deferring setup" > /dev/kmsg
 		return 0
 	fi
 	if ubifs_formatted; then
@@ -98,25 +97,19 @@ start() {
 		echo "e2631-userdata: formatted volume present, enable/migrate failed - staying on the internal overlay" > /dev/kmsg
 		return 0
 	fi
-	# unformatted volume: default-adopt unless the user opted out
 	if ! autoadopt; then
 		echo "e2631-userdata: no formatted volume, staying on the internal overlay (to adopt the 47 MiB partition run /sbin/e2631-userdata-init)" > /dev/kmsg
 		return 0
 	fi
 	echo "e2631-userdata: adopting the 47 MiB partition (auto; opt-out with e2631.storage.autoadopt=0)" > /dev/kmsg
-	# the preinit attach hook (79_e2631_userdata) attaches the blank volume
-	# before this gate runs - and userdata-init refuses to ubiformat a volume
-	# that is already attached (measured 2026-11-07: "REFUSE: UBI ubi0 is
-	# already attached").  The volume is blank here (ubifs_formatted said
-	# so), nothing is mounted from it, so detaching is safe.
-	ubidetach -d 0 2>/dev/null
-	# init demands BOTH the E2631_CONFIRM environment and an interactive
-	# "type ERASE_USERDATA_PARTITION" on stdin (first boot has no tty, and
-	# the gate IS the confirmer) - feed the answer through the pipe; the
-	# hard checks inside init still gate the erase.
-	if printf 'ERASE_USERDATA_PARTITION\n' | E2631_CONFIRM=ERASE_USERDATA_PARTITION /sbin/e2631-userdata-init --apply > /dev/kmsg 2>&1; then
-		migrate_and_enable && return 0
-		echo "e2631-userdata: volume formatted; migration deferred to the next boot" > /dev/kmsg
+	if /sbin/e2631-userdata-init --auto > /dev/kmsg 2>&1; then
+		if ubifs_formatted; then
+			migrate_and_enable && return 0
+			echo "e2631-userdata: migration deferred to the next boot" > /dev/kmsg
+		else
+			ubidetach -d 0 2>/dev/null
+			echo "e2631-userdata: no verified UBIFS volume; staying on the internal overlay" > /dev/kmsg
+		fi
 	else
 		echo "e2631-userdata: auto-adopt failed - the internal overlay stays in charge; see 'logread | grep e2631-userdata'" > /dev/kmsg
 	fi

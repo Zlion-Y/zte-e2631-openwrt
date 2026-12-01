@@ -53,7 +53,7 @@ trade-offs are in [docs/known-issues.md](docs/known-issues.md) and `docs/v1.*-pr
 ## Board facts a builder must know
 
 * one WAN + three LAN, all four on the integrated GbE PHYs - no external PHY
-* 256 MiB RAM, 128 MiB SPI-NAND (HYF1GQ4UTACAE, 2 KiB pages / 128 KiB blocks)
+* 256 MiB RAM, 128 MiB SPI-NAND (2 KiB pages / 128 KiB erase blocks, [multiple flash variants](docs/known-issues.md#spi-nand-part-coverage))
 * whole-image A/B slots (0x700000 / 0x2300000, 28 MiB each); slot roles are
   NOT fixed - cspboot boots "valid header CRC1 + higher serial", ties to slot 0
 * no USB: the vendor kernel has no USB at all, and probing the controller on

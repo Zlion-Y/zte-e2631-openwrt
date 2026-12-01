@@ -25,6 +25,12 @@ gcc -std=gnu11 -Wall -Wextra -Werror -o /tmp/e2631-slot-decisions 	"$REPO/tests/
 /tmp/e2631-slot-decisions || { echo "FAIL: slot-decision unit tests" >&2; exit 1; }
 echo "PASS: slot-decision unit tests (install/upgrade guards, identity)"
 
+gcc -std=gnu11 -Wall -Wextra -Werror -o /tmp/e2631-slot-write "$REPO/tests/test-slot-write.c"
+/tmp/e2631-slot-write
+
+gcc -std=gnu11 -Wall -Wextra -Werror -o /tmp/e2631-slot-image "$REPO/tests/test-slot-image.c"
+/tmp/e2631-slot-image
+
 # P0-3: the slotpart parser's decision core - the cspboot-equivalent choice
 # between two slot headers, 11 cases, every failure keeping the built-in layout.
 gcc -std=gnu11 -Wall -Wextra -Werror -o /tmp/e2631-slotpart-decisions 	"$REPO/tests/test-slotpart-decisions.c"

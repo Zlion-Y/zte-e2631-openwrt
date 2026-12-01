@@ -15,7 +15,7 @@ case "$st" in
 		echo "PLAN: no userdata partition on this flash layout; extroot unavailable"
 		;;
 	NO_UBI_ATTACHED)
-		echo "PLAN: partition exists, no UBI attached - it will be attached during preinit on the next boot; if it was never initialized run /sbin/e2631-userdata-init"
+		echo "PLAN: partition exists, no UBI attached. Preinit attaches it only when extroot is enabled in the internal fstab. Use /sbin/e2631-userdata-init --plan to inspect initialization."
 		;;
 	UBI_ATTACHED_NO_USERDATA_VOLUME)
 		echo "PLAN: UBI attached but no volume - run /sbin/e2631-userdata-init"

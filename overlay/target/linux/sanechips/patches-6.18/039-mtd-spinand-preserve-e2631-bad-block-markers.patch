@@ -1,0 +1,44 @@
+From: E2631 OpenWrt contributors
+Subject: [PATCH] mtd: spinand: preserve E2631 factory bad-block markers
+
+Keep the bad-block reader so NAND, UBI and JFFS2 can avoid existing
+bad blocks. On the E2631, reject block retirement outside userdata.
+Within userdata, retire newly failing blocks only in the in-memory
+NAND bad-block cache so ubiformat and UBI can proceed with other blocks.
+The original bootloader will still see only factory or pre-existing markers.
+
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -1042,11 +1042,31 @@ static int spinand_mtd_block_markbad(struct mtd_info *mtd, loff_t offs)
+ 	struct nand_device *nand = mtd_to_nanddev(mtd);
+ 	struct spinand_device *spinand = nand_to_spinand(nand);
++	struct device_node *np = mtd_get_of_node(mtd);
+ 	struct nand_pos pos;
++	bool volatile_policy = of_property_present(np, "zte,volatile-bad-block-range");
++	u32 range[2];
+ 	int ret;
+ 
++	if (volatile_policy &&
++	    (of_property_read_u32_array(np, "zte,volatile-bad-block-range", range, 2) ||
++	     offs < range[0] || offs - range[0] >= range[1] ||
++	     !nanddev_bbt_is_initialized(nand)))
++		return -EOPNOTSUPP;
++
+ 	nanddev_offs_to_pos(nand, offs, &pos);
+ 	mutex_lock(&spinand->lock);
+-	ret = nanddev_markbad(nand, &pos);
++	if (!volatile_policy) {
++		ret = nanddev_markbad(nand, &pos);
++	} else if (nanddev_isbad(nand, &pos)) {
++		ret = 0;
++	} else {
++		/* Do not program OOB or persist a bad-block table on this board. */
++		ret = nanddev_bbt_set_block_status(nand,
++						  nanddev_bbt_pos_to_entry(nand, &pos),
++						  NAND_BBT_BLOCK_WORN);
++		if (!ret)
++			mtd->ecc_stats.badblocks++;
++	}
+ 	mutex_unlock(&spinand->lock);
+ 
+ 	return ret;

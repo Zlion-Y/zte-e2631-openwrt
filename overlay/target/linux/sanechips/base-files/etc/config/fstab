@@ -11,7 +11,7 @@ config global
 # (UBIFS create_default_filesystem on first mount), so the activation gate in
 # /etc/init.d/e2631-userdata flips this to 1 only after the volume was seen
 # to carry a real UBIFS superblock.  Until then the router runs on the
-# internal jffs2 overlay, and booting never formats anything.
+# internal jffs2 overlay. Preinit checks this setting before attaching UBI.
 config mount 'e2631_extroot'
 	option device '/dev/ubi0_0'
 	option target '/overlay'

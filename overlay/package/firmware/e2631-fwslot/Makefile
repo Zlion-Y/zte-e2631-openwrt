@@ -32,11 +32,14 @@ define Build/Compile
 	# only thing that runs there unchanged.
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -static -Wall -Werror \
 		-o $(PKG_BUILD_DIR)/e2631-fwslot $(PKG_BUILD_DIR)/e2631-fwslot.c
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -static -Wall -Werror \
+		-o $(PKG_BUILD_DIR)/e2631-nand-audit $(PKG_BUILD_DIR)/e2631-nand-audit.c
 endef
 
 define Package/e2631-fwslot/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/e2631-fwslot $(1)/usr/sbin/e2631-fwslot
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/e2631-nand-audit $(1)/usr/sbin/e2631-nand-audit
 	$(INSTALL_DIR) $(1)/lib/upgrade/platform.d
 endef
 

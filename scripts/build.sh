@@ -32,6 +32,22 @@ grep -q '^CONFIG_TARGET_DEVICE_sanechips_generic_DEVICE_zte_zxhn-e2631=y' "$E263
 	die "the E2631 device is not selected in $E2631_TREE/.config - the seed did not land"
 e2631_need_cmd make "run the build" || exit 1
 
+# ttyd 1.7.7 exits on startup with libwebsockets 5.1. Keep the backport in
+# the feed's patch queue until the feed upgrades ttyd or carries the fix.
+TTYD_FEED="$E2631_TREE/feeds/packages/utils/ttyd"
+TTYD_PATCH="$TTYD_FEED/patches/299-e2631-libwebsockets-5.1.patch"
+if [ -d "$TTYD_FEED" ]; then
+	if grep -Eq '^PKG_VERSION[[:space:]]*:=[[:space:]]*1\.7\.7$' "$TTYD_FEED/Makefile" &&
+	   ! grep -rEq --exclude='299-e2631-libwebsockets-5.1.patch' \
+		'^\+[[:space:]]*uv_run\(server->loop, UV_RUN_DEFAULT\);' "$TTYD_FEED/patches" 2>/dev/null; then
+		mkdir -p "$TTYD_FEED/patches"
+		cp "$E2631_KIT/scripts/patches/ttyd-libwebsockets-5.1.patch" "$TTYD_PATCH"
+		say "applying ttyd libwebsockets 5.1 compatibility patch"
+	else
+		rm -f "$TTYD_PATCH"
+	fi
+fi
+
 STAMP=$(date +%Y%m%d-%H%M%S)
 BUILDDIR="$E2631_OUT/build-$STAMP"
 LOG="$BUILDDIR/world.log"

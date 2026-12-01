@@ -161,11 +161,11 @@ points at something in the repository or at a measurement.
   workaround: "compare by minification-safe substrings (expect:{ not expect: {), never by md5 against the source; the fixes WERE in the image every time"
 - id: SPI-NAND-PART-COVERAGE
   severity: major
-  status: wontfix
+  status: open
   surface: flashing another board
-  symptom: a unit whose flash is not in the upstream spi-nand table gets no rootfs, so it stays on the vendor slot (not bricked)
-  verified: yes for the DS35Q1GA/GB 128/256 Mbit batch (docs/02 section S.8, S.9)
-  note: adaptation was evaluated on 2026-10-15 and deliberately not done; the method to do it is documented
+  symptom: an unrecognized SPI-NAND ID prevents the Linux MTD device from appearing, so the kernel cannot mount rootfs
+  verified: E2631 boot logs show both cd:71 and 01:15, see the chip table below
+  note: validate detection, read/write behavior and extroot independently on each batch
 - id: APPLY-COPIES-NOT-SYNC
   severity: minor
   status: mitigated
@@ -366,20 +366,92 @@ you spend the attempt.
 
 ## SPI-NAND-PART-COVERAGE
 
-Whether a given unit boots our image depends on the flash part, not on the board: the
-kernel matches SPI-NAND on (manufacturer, device) ID, and an unknown ID means the MTD
-device never appears, so there is no rootfs and the box falls back to the vendor slot.
-For the DS35Q1GA / DS35Q1GB batch the comparison was done end to end (`docs/02` sections
-S.8, S.9): the vendor's own table has parts ours lacks, and adapting them is possible but
-each part needs its own OOB layout and ECC request - `ECCREQ(4,512)` with 64-byte OOB on
-one, `ECCREQ(8,512)` with 128-byte OOB on the sibling, and getting that wrong is a
-silently uncorrectable page. The decision on 2026-10-15 was to stop there. The method to
-resume it - carve the vendor kernel's flash table out of the package and diff it against
-upstream - is scripted in `wsl/vendor-flash-table.sh`.
+One E2631 image uses the Sanechips SPI controller and the Linux SPI-NAND
+manufacturer tables. The chip's JEDEC ID selects its geometry, ECC and OOB
+operations. The E2631 partition and slot layout is shared by the 128 MiB
+variants with 2 KiB pages and 128 KiB erase blocks.
+
+| Chip or vendor identification | ID | OOB per page | Evidence |
+|---|---|---:|---|
+| FORESEE F35SQA001G | `cd:71` | 64 B | E2631 boot verified. Retest writes and extroot with the cache-load workaround. |
+| HYF1GQ4UTACAE as identified by the original bootloader | `01:15` | 64 B | Earlier E2631 boot verified. Linux identifies this ID under SkyHigh. |
+| Dosilicon DS35Q1GA | `e5:71` | 64 B | OpenWrt driver import. E2631 hardware verification pending. |
+| Dosilicon DS35Q1GB | `e5:f1` | 128 B | OpenWrt driver import. E2631 hardware verification pending. |
+| Dosilicon DS35M1GA | `e5:21` | 64 B | OpenWrt driver import for a 1.8 V chip. E2631 hardware and supply configuration unverified. |
+
+The imported Dosilicon entries carry distinct ECC settings for Q1GA and Q1GB
+(`4/512` and `8/512`). The original firmware's chip table includes other
+families. Use `wsl/vendor-flash-table.sh` and the actual board's boot log to
+compare IDs, then verify page geometry, OOB layout, factory bad-block handling
+and erase/program/readback on each added part.
 
 ## USERDATA-DEFAULT-ADOPT (v1.9 behaviour change)
 
-The 47 MiB userdata partition is now adopted by default: at boot the
+On 2026-11-30 an E2631 running the Wi-Fi offload build reached OpenWrt on
+slot 1 after the first-boot `userdata` initialization failed. UBI reported
+write and erase errors (`-EIO`), exhausted its reserved blocks and detached
+`mtd10`. The system used the internal JFFS2 overlay and SSH was available.
+The first recovery build defaulted `e2631.storage.autoadopt` to `0` while
+the NAND write failure was under investigation.
+
+On the same unit, the U-Boot 2013.04 `nand bad` list contained 303 of the 376
+`userdata` blocks. The Linux `MEMGETBADBLOCK` scan returned 19 offsets, all
+present in the U-Boot list. U-Boot raw OOB dumps of the first page of every
+block reproduced the list exactly: bytes 0–1 were `00 00` on 303 blocks and
+`ff ff` on the remaining 73. The 376 second-page OOB areas were all `ff`.
+The Linux dump and U-Boot capture were taken at different times. At flash
+offset `0x05f60000`, both captures have a valid EC header of the same image
+sequence, with erase count 0 in the Linux dump and 1 in the U-Boot capture.
+Two other sampled pages returned zeros in the earlier Linux dump and valid
+EC headers in the U-Boot capture. The captures do not establish a simultaneous
+driver disagreement or show that the marked blocks are physically defective.
+
+An authorized recovery test on `0x04040000` saved all 64 pages and OOB first.
+U-Boot erased the block, then successfully wrote and verified a 128 KiB test
+pattern. A normal cleanup erase returned all 135168 data and OOB bytes to
+`ff`. The `nand bad` list changed from 303 to 302 entries and only this
+offset disappeared. The result establishes that this block could be reclaimed
+in U-Boot and leaves the other marked blocks untested.
+
+At the next boot, the old preinit hook attached `mtd10` even though the
+internal fstab disabled extroot and `e2631.storage.autoadopt=0`. UBI found
+302 bad blocks at attach, then its background worker failed to program PEB
+10 (`0x04040000`) and marked it bad again. The serial log confirmed the chip
+as FORESEE F35SQA001G (`cd:71`). The Sanechips target now carries OpenWrt's
+FORESEE program-load reset workaround from the MediaTek target
+([openwrt#17963](https://github.com/openwrt/openwrt/pull/17963)). Verify the
+Linux write path on the affected unit before reclaiming additional blocks.
+
+After the next sysupgrade attempt, U-Boot reported all 224 blocks of slot 1
+as bad. Raw samples at the slot start, rootfs start and header address held
+the same page from the new kernel. The previous `e2631-fwslot` retried a
+failed block write at the next offset after marking the previous block bad,
+which is incompatible with fixed payload offsets. The first write failure's
+cause was not captured. Recovery erased only slot 1 in U-Boot and verified
+all raw pages were erased. The kernel/rootfs body and then the version header
+were written to their fixed addresses and verified byte for byte. U-Boot
+booted slot 1, LuCI and both radios came up, and `userdata` stayed detached.
+The host-side fix makes the flasher stop at the first required erase or
+write failure and preserves the existing bad-block markers.
+
+On the recovered FORESEE unit, the Linux MTD driver with the cache-load
+workaround passed an explicitly authorized test of unmarked userdata PEB 2
+(`0x03f40000`). All 128 KiB matched the written pattern. A cleanup erase
+returned the data and OOB to `ff`. The complete 303-entry bad-marker list
+was unchanged and both firmware slots still verified. This test covered one
+unmarked block on this unit. Previously marked userdata blocks still need
+individual checks before reuse.
+
+The current development build enables first-boot initialization of blank
+`userdata` again. It attaches recognized UBI data without reformatting it
+and leaves unrecognized data alone. OpenWrt keeps existing NAND markers.
+The SPI-NAND driver rejects new bad-block marks outside `userdata` and
+keeps retirements within `userdata` only in the RAM bad-block cache. Each
+reboot starts again from the on-flash markers. The updater skips marked
+padding or tail blocks while preserving the checked payload and fixed
+version-header offsets. A marked required block stops it before erasure.
+
+In v1.9 the 47 MiB userdata partition was adopted by default: at boot the
 activation gate (`/etc/init.d/e2631-userdata`) formats an unformatted volume
 automatically, copies the live internal-overlay configuration onto it, and
 enables the extroot fstab entry - `/overlay` moves to the ~35 MiB volume on
@@ -442,7 +514,9 @@ after fstools' mount_root already pivoted the jffs2 - and the jffs2 upper of a
 live overlayfs cannot be swapped out under it.  The takeover therefore belongs
 to the NEXT boot, and the code path for it exists and is safe:
 
-  preinit_main:  79_e2631_userdata attaches the UBI (79 < 80, so /dev/ubi0_0
+  preinit_main:  79_e2631_userdata reads the internal JFFS2 fstab on a
+                 read-only mount, then attaches UBI only if that fstab
+                 enables the userdata extroot (79 < 80, so /dev/ubi0_0
                  exists before mount_root);
   80_mount_root: mount_root start -> mount_extroot("") (libfstools/extroot.c)
                  forks /sbin/block extroot (block.c main_extroot), which mounts

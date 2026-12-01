@@ -1,0 +1,10 @@
+#!/bin/sh
+
+. /lib/functions.sh
+[ "$(board_name)" = zte,zxhn-e2631 ] || exit 0
+
+# OpenWrt publishes the architecture feeds, but has no snapshot target feed
+# for this port. Keep user-configured feeds and the bundled trust keys.
+feeds=/etc/apk/repositories.d/distfeeds.list
+[ -f "$feeds" ] || exit 0
+sed -i '/^https:\/\/downloads\.openwrt\.org\/snapshots\/targets\/sanechips\/generic\/packages\/packages\.adb$/d' "$feeds"
