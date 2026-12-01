@@ -1,108 +1,52 @@
 # ZTE ZXHN E2631 · OpenWrt
 
-中兴巡天 AX3000（ZX279128S）的 OpenWrt 移植：overlay + 板级工具 + 打包器。
-固件与各版本变更日志见 [Releases](https://github.com/Zlion-Y/zte-e2631-openwrt/releases)；
-逐项实测与取舍记在 [docs/known-issues.md](docs/known-issues.md)。
-本仓库不提供、也不链接原厂固件；随仓库分发的第三方物料见 [NOTICE](NOTICE)。
+[English](README.en.md) · [固件下载](https://github.com/Zlion-Y/zte-e2631-openwrt/releases/tag/v1.9.1)
+
+中兴巡天 AX3000（ZXHN E2631，ZX279128S）的 OpenWrt 移植。v1.9.1 是迁移预发布，候选镜像已在 FORESEE F35SQA001G 批次实测。刷机前请核对机型和 [SPI-NAND 批次](docs/known-issues.md#spi-nand-part-coverage)。
+
+> [!WARNING]
+> **刷机风险**：刷机可能导致设备无法启动、配置或数据丢失，并可能需要通过串口恢复。不同硬件和闪存批次的表现可能不同。
+>
+> **免责声明**：本项目及固件按现状提供，不作任何保证。刷机及使用风险由操作者自行承担，责任限制见 [LICENSE](LICENSE)。
 
 ## 芯片与硬件状态
 
-| 芯片 / 部件 | 规格 | 驱动 | 状态 |
-|---|---|---|---|
-| SoC | ZTE ZX279128S，双核 Cortex-A9 @1 GHz，256 MiB DDR2 | — | ✅ |
-| 千兆交换 | 4×内部 GbE PHY（ZX5201，eth0-3 独立 netdev） | `zx279128s-eth`（内建） | ✅ |
-| 硬件转发 | PPE 分类器/修改器（0x92000000）+ NPP/IDM/TM 引擎 | `zx279128s-ppe` + nft flowtable | ✅ IPv4 |
-| 无线 | MT7916AN + MT7976DN（Filogic 630，DBDC 2×2） | mt7915e（mt76）+ 原厂 caldata | ✅ |
-| Flash | SPI-NAND 128 MiB（2 KiB 页 / 128 KiB 块，多个芯片批次） | `spi-zx` + `spi-nand`，按 JEDEC ID 探测 | 见[闪存批次](docs/known-issues.md#spi-nand-part-coverage) |
-| PCIe | Gen1 x1（挂 MT7916） | `zx279128s-pcie` | ✅ |
-| UART | PL011 ×2 @115200n8 | pl011 | ✅ |
-| LED | 三色：`red/green/blue:status`（active-low） | gpio-leds + `e2631-leds` | ✅ |
-| USB | 未贴片 / 探测会挂死 | — | ❌ 保持禁用 |
-| 原厂私有加速 | IDM / NPP / TM（cspkernel 4.1 私有栈） | 未移植 | ❌ |
+| 硬件 | 规格 |
+|---|---|
+| CPU | 中兴 ZX279128S，双核 Cortex-A9 @ 1 GHz |
+| 无线芯片 | MediaTek MT7916AN + MT7976DN，双频 Wi-Fi 6 |
+| ROM | 128 MiB SPI-NAND |
+| RAM | 256 MiB DDR2 |
 
 ## 适配状态
 
-✅ = 已适配并在实机验证；⚠️ = 部分可用 / 带限制；❌ = 未适配
-
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| 原厂网页刷入（supgrade） | ✅ | 写入目标槽，serial 自动递增 |
-| 系统内升级（sysupgrade / LuCI） | ✅ | 原地升级运行槽；写前校验另一槽原厂镜像完好 |
-| 双槽 A/B + 切回原厂 | ✅ | `e2631-fwslot switch` / LuCI 板卡页；槽角色按内容判定，不写死槽号 |
-| 千兆有线 4 口（1 WAN + 3 LAN） | ✅ | 1000M full；WAN/LAN 可手动互换（`e2631-wanport` / LuCI 页面） |
-| 硬件流卸载（IPv4） | ✅ | PPE 直转，实测 ≥395 Mbit/s、CPU 7%；384 条流表，溢出自动回落 |
-| 硬件流卸载（IPv6） | ❌ | 走 CPU 软件路径（PPE 激活时 IPv6 trap 恒开保证正确性） |
-| Wi-Fi 双频 AP | ✅ | 2.4G = HE40（ch1）/ 5G = HE80（ch36）；RF 校准为原厂 caldata 全量透传 |
-| Wi-Fi 硬件加速 | ✅ | 一致性 DMA 层（ACP + mt76 + gmac RX 可缓存拷贝）之上，再经 NPP 的 IDM 把 Wi-Fi 站点流硬件直通（复刻原厂通路）：PPE 硬件 NAT → IDM 零拷贝 → 网桥 → mt76，上行纯 ACK 也经 IDM 卸载。5G 路由转发 ~200 → ~880 Mbit/s、单流 ~890，CPU 有余量，sha256 一致。见 [docs/wifi-accel.md](docs/wifi-accel.md) |
-| 47 MiB userdata 扩展存储 | ⚠️ | 首启自动初始化空白分区，下次启动启用 UBIFS；失败时继续使用内置 JFFS2 |
-| LuCI 中文后台（Argon） | ✅ | 板卡页：槽位表 / 在线升级 / WAN 口选择 / 备份 |
-| WAN 侧调试访问 | ✅ | WAN 区放行私网段 22/80/443（**首启无密码，先设密码**） |
-| 在线更新 | ✅ | GitHub Release 检查 + 下载，SHA256 强制校验，按数字比较版本 |
-| LED 状态灯 | ✅ | 启动红慢闪 → 联网绿常亮 / 离线红常亮 |
-| NTP / 时区 / 中文 | ✅ | Asia/Shanghai，国内 NTP 源 |
-| 内置插件 | ✅ | SmartDNS / nlbwmon / UPnP / WOL / adblock-fast 随镜像内置（中文界面） |
-| 代理栈 homeproxy | ⚠️ | sing-box 1.14.0 + LuCI，经 apk 装入 userdata 卷（Release 附件），订阅导入/中文 |
-| 槽位布局 | ✅ | rootfs 窗口 17M（为内置插件扩容，上限按原厂头位置反推），升级包 21.2 MiB |
-| USB | ❌ | 保持禁用（未贴片，探测挂死） |
-| PPPoE 硬件转发 | ✅ | PPE 上行插入、下行剥离 PPPoE 头（环回测试床实测下行 888–918 / 上行 593–628 Mbit/s，CPU 基本空闲）；UDP 上行仍走 CPU（PPE 加头后不做 MTU 检查），见 known-issues PPE-PPPOE |
+| 有线 IPv4 / IPv6 | ✅ 转发正常 | 1 个千兆 WAN 口、3 个千兆 LAN 口。IPv4 支持 PPE 硬件卸载，IPv6 由 CPU 转发。 |
+| 无线硬件加速 | ⚠️ 部分卸载 | 默认 2.4 GHz HE40、5 GHz HE80。PPE/IDM 加速符合条件的 IPv4 流量，5 GHz 路由转发实测约 880–890 Mbps。[无线实测](docs/wifi-accel.md) |
+| CPU 转发 | ✅ 可用 | IPv6 和无线 TCP 上传数据走 CPU。纯 CPU 转发能否跑满千兆，仍待实测。 |
+| 双槽与扩展存储 | ✅ 已实测 | 两个 28 MiB 固件槽可切换。47 MiB `userdata` 完成初始化并启用 extroot 后，下次重启挂载为 UBIFS `/overlay`。 |
 
-## 原厂驱动重写线（`native` 分支，实验）
+## 刷入与回退
 
-主固件用 mt76 驱动 MT7916，能用。`native` 分支做的是另一件事：**不用 mt76**，把原厂
-4.1.25 的 `mt7916.ko`（未 strip，25 345 个符号）当作唯一行为规范，在 6.18 上把
-WFDMA / MCU 双核 / 私有 TXD 这一层显式重写出来，目标是让无线侧也能接上 SoC 的硬件加速，
-而不是停在 mt76 的 CPU 路径上。
+1. 备份配置及扩展存储数据，准备好串口恢复手段。
+2. **v1.9.0 用户请停用该版本的在线更新和系统内升级。** 先用 Release 附带的 `e2631-nand-audit --scan` 检查两个固件槽。目标槽无坏块标记时，切回原厂，从 `supgrade` 上传新版 `.bin`。目标槽已报坏时，先排查槽位。
+3. 新装默认管理地址为 `192.168.50.1`。首次进入时设置管理密码和 Wi-Fi 密码。需要回原厂时，确认原厂槽完整后运行 `e2631-fwslot switch` 并重启。
 
-三条做法：
+[版本说明](docs/relnotes-v1.9.1.md) · [坏块检测与恢复](docs/nand-marker-recovery.md)
 
-1. **读二进制，不猜**。宿主 binutils 不认 ARM，所以自带 ELF32 解析 + capstone 的反汇编工具
-   （`native/tools/re/`），按符号取函数、按重定位还原调用目标；
-2. **先算再刷**。字段表读全、手算期望值，刷机只验证固件行为，不验证"我算错没有"；
-3. **一次一个假设**。一个 boot 只有一轮"复位→下载→RDY"，命令写错会把 WA 核打死只能重刷。
-
-**结论（版本 3.97，2026-11-02）**：前四段对齐成立——固件下载（`fw-state=7`）、校准上传
-（4 页 `ret=0`）、band0 的 MAC/DEV/信道/BSS/STA_REC/DRR 全部 `ret=0`、数据帧描述符字节正确
-且被 DMA 引擎取走。**但"引擎读走描述符"与"帧真的出现在空中"之间还差两层主机侧初始化**
-（MAC 层的 band 寄存器、AP 启动的信标/TBTT/中断收尾），这两层目前是空白，也是下一步唯一要做的事。
-
-完整过程、已确证的寄存器事实、已排除的假设与后续路线见
-[docs/原生无线驱动重写-2026-11-02.md](docs/原生无线驱动重写-2026-11-02.md)。
+若启用条件满足，第二次启动仍无法读写挂载 `/overlay`，请按固件 BUG 报告。固件保留现有坏块标记，确认误标后再按块处理。
 
 ## 构建
 
-WSL（或任意 Linux）内：
-
-```sh
-git clone --branch pr-zte-zxhn-h3600 https://github.com/Zlion-Y/openwrt-sanechips-mirror openwrt
-git -C openwrt checkout db8b8d4130457dbe46558a7cea872dd2dae539e6
-./apply.sh openwrt          # 或 make bootstrap：铺 overlay + 补丁 + 种子配置
-make check                  # 本地门禁（语法 / ash / 槽位工具 / dts 交叉引用 / 凭据扫描）
-make build                  # make world + 打包成原厂 .bin
-```
-
-- 打包默认用随仓库的版本头切片 `seed/vendor-verhdr-8b8.bin`（与官方全包逐字节同果），
-  也可用 `--template` 指向你手里的官方包；
-- 打包器独立复核几何与 CRC，`tools/verify_img.mjs` 静态筛查"起不来"类问题；
-- 详细步骤、网络补丁与注意事项见 [BUILD.md](BUILD.md)。
+在 Linux 或 WSL 中运行 `make bootstrap`、`make check`、`make build`。依赖和打包步骤见 [BUILD.md](BUILD.md)。第三方材料见 [NOTICE](NOTICE)。
 
 ## 致谢
 
-- **[@ghahramani](https://github.com/ghahramani)** —— H3600 整条线：
-  [openwrt#25469](https://github.com/openwrt/openwrt/pull/25469)、
-  [构建分支](https://github.com/ghahramani/openwrt/tree/zte-zxhn-h3600)、
-  [主线 RFC](https://github.com/ghahramani/linux/tree/h3600-linux-rfc)、
-  [工程长文](https://ghahremani.medium.com/resurrecting-isp-e-waste-how-an-ai-breakthrough-unlocked-the-hyperoptic-zte-h3600-ported-modern-60e74c87c11e)。
-  本仓库 overlay 基线树即该分支镜像（钉在 `db8b8d4`）；其中若干公开说法在这块板子上不成立，
-  逐条更正见 [docs/01](docs/01-情报汇总与事实核验-2026-10-13.md)。
-- **[@zwzzrl](https://github.com/zwzzrl/zte-e2631-openwrt)** —— 手动 WAN 口选择、IPv6 硬件卸载打断 TCP
-  的发现与因果链、`e2631-wifi-boot` 重配网修复，以及 PPE 逆向的多项输入。
-- **[@zwthys-cyber](https://github.com/zwthys-cyber/zte-e2631-openwrt)** —— 升级加固
-  （`SHA256SUMS`、仅 https 镜像加速、失败路径回归）与 CI 基线。
-- **[cubingmucus998/zte-zx279128s-recon](https://github.com/cubingmucus998/zte-zx279128s-recon)** ——
-  这颗 SoC 最早的公开 DTB、分区表与 flash 事实。
-- **[@cnjn](https://github.com/cnjn)** —— [zxslc-sr1010](https://github.com/cnjn/linux-mainline-zte-zxslc-sr1010)
-  的 UART 逆向与主线补丁；[zte-mesh](https://github.com/cnjn/zte-mesh) 自 v1.3 起整体引入。
-- **[openwrt.style.dev/h3600](https://openwrt.style.dev/h3600/)** 与
-  [恩山讨论帖](https://www.right.com.cn/forum/thread-8487689-1-3.html) —— 只当线索：前者抓取时 502
-  且站内说法互斥，后者补了不少没被英文记录的原始行为。
-- **OpenWrt / Linux 上游与 mt76 维护者（@nbd168 等）** —— 本仓库只带一个 mt76 补丁与三个 target 补丁。
+- [@xdqi](https://github.com/xdqi)（Sheldon Qi） — PPPoE 硬件转发、Wi-Fi 一致性 DMA 和 IDM 卸载。[PR #4](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/4) · [PR #5](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/5) · [PR #6](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/6)
+- [@ghahramani](https://github.com/ghahramani) — H3600 移植与 Sanechips 构建基线。[OpenWrt PR #25469](https://github.com/openwrt/openwrt/pull/25469)
+- [@tigaotg](https://github.com/tigaotg) — Wi-Fi 启动、PL310 和 UBIFS extroot 的实机排查。[PR #1](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/1)
+- [@zwzzrl](https://github.com/zwzzrl) — WAN 口选择、IPv6 转发和 PPE 排查。
+- [@zwthys-cyber](https://github.com/zwthys-cyber) — 升级校验与 CI。
+- [@cubingmucus998](https://github.com/cubingmucus998/zte-zx279128s-recon) 和 [@cnjn](https://github.com/cnjn) — 设备树、分区与同平台驱动研究。
+- OpenWrt、Linux 和 mt76 的上游维护者。

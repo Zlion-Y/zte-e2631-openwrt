@@ -1,228 +1,52 @@
-# OpenWrt for the ZTE ZXHN E2631 (Sanechips ZX279128S)
+# OpenWrt for the ZTE ZXHN E2631
 
-[中文](README.md) · **English**
+[中文](README.md) · [Firmware download](https://github.com/Zlion-Y/zte-e2631-openwrt/releases/tag/v1.9.1)
 
-**To build this: [BUILD.md](BUILD.md).** It is the single supported path from a clone to
-a package that flashes, and it lists the two inputs this repository cannot hand you (the
-pinned base tree, the vendor version-header template) plus the failure modes.
-`make check` runs every gate. [docs/architecture.md](docs/architecture.md) maps the
-pieces; [docs/known-issues.md](docs/known-issues.md) is the machine-readable honest list,
-including what is still broken on real hardware.
+An OpenWrt port for the ZTE ZXHN E2631 (ZX279128S). v1.9.1 is a migration pre-release. The candidate was tested on a unit with FORESEE F35SQA001G NAND. Check the model and [SPI-NAND variant](docs/known-issues.md#spi-nand-part-coverage) before flashing.
 
-This one repository holds the whole port: the overlay that turns the base tree into an
-E2631 build (`overlay/`), the local build path (`wsl/`, grouped in `wsl/INDEX.md`, and the
-portable entry points in `scripts/`), the board-side scripts and the vendor-side flash
-plans (`board/`), the Windows-side tooling (`host/`), and the two working documents with
-the evidence notes (`docs/`). The build happens in WSL on this machine; `make check` is the
-local gate, `.github/workflows/check.yml` runs the same set on every push/PR, and
-`.github/workflows/firmware.yml` builds on demand.
+> [!WARNING]
+> **Flashing risks.** Flashing may prevent the router from booting, erase settings or data, or require serial recovery. Behavior can vary by hardware and NAND variant.
+>
+> **Disclaimer.** The project and firmware are provided as is, without warranty. You flash and use the firmware at your own risk. See [LICENSE](LICENSE) for the limitation of liability.
 
-    git clone --branch pr-zte-zxhn-h3600 https://github.com/Zlion-Y/openwrt-sanechips-mirror openwrt
-    git -C openwrt checkout db8b8d4130457dbe46558a7cea872dd2dae539e6
-    ./apply.sh openwrt
+## Hardware
 
-`scripts/bootstrap.sh` does those three lines, the feeds and the seed config, and
-witnesses each one; `scripts/build.sh` then continues to a flashable package.
+| Component | Specification |
+|---|---|
+| CPU | ZTE ZX279128S, dual-core Cortex-A9 at 1 GHz |
+| Wi-Fi chipset | MediaTek MT7916AN + MT7976DN, dual-band Wi-Fi 6 |
+| ROM | 128 MiB SPI-NAND |
+| RAM | 256 MiB DDR2 |
 
-Packaging into the vendor upgrade format is `node host/release.mjs --dir <out/build-dir>`
-from anywhere: `out/`, the base tree and the template package resolve through
-`E2631_WORK`/`E2631_TREE`/`E2631_TEMPLATE` (environment or `.env`, see
-`.env.example`), so the run no longer depends on which directory you stood in. It packs,
-then re-derives the geometry independently and screens the artifact for the things that
-stop a boot. The version-header template **ships here** as `seed/vendor-verhdr-8b8.bin` -
-532 bytes, the outer header plus that 512-byte version header - so packing needs no
-`--template` and no vendor firmware on your disk; measured, packing one build directory
-with the slice and with the full 21 MB official package gives **the same bytes**
-(`02b35106…`, which is the published `v1.2`). [seed/README.md](seed/README.md) carries the
-provenance and the caveats about re-cutting your own.
+## Support status
 
-Three screens run before the forty-minute build is allowed to be the test:
-`tools/dts_lint.mjs` resolves the board file's includes, `&labels` and
-dt-binding macros against the kernel patches and the fetched headers; the
-slot tool is compiled natively with `-Werror` and has to accept a synthesized
-package and reject one byte-flipped copy; and `tools/verify_img.mjs` checks
-the finished image for the things that stop a boot - `root=` against the
-partition order the dtb really creates, built-in flash/squashfs/jffs2
-drivers, the forced command line, USB and watchdog staying disabled,
-soft-float, and the root filesystem's package list.
+| Feature | Status | Details |
+|---|---|---|
+| Wired IPv4 / IPv6 | ✅ Forwarding works | One Gigabit WAN and three Gigabit LAN ports. IPv4 supports PPE hardware offload. The CPU forwards IPv6. |
+| Wi-Fi hardware acceleration | ⚠️ Partial offload | Defaults to HE40 on 2.4 GHz and HE80 on 5 GHz. PPE/IDM accelerates eligible IPv4 traffic. The 5 GHz routed test reached about 880–890 Mbps. [Wireless test results](docs/wifi-accel.md) |
+| CPU forwarding | ✅ Available | The CPU handles IPv6 and Wi-Fi TCP upload payloads. Gigabit throughput with CPU forwarding alone is still unverified. |
+| Dual slots and extended storage | ✅ Tested | Two 28 MiB firmware slots. After initialization and extroot setup, the 47 MiB `userdata` partition mounts as UBIFS at `/overlay` on the next reboot. |
 
-Per-version firmware, measured status and changelog live in
-[Releases](https://github.com/Zlion-Y/zte-e2631-openwrt/releases); the per-item evidence and
-trade-offs are in [docs/known-issues.md](docs/known-issues.md) and `docs/v1.*-progress.md`.
+## Installation and rollback
 
-## Board facts a builder must know
+1. Back up your settings and files on extended storage. Have serial recovery available.
+2. **On v1.9.0, stop using its online updater and in-system upgrade.** Scan both firmware slots with the release's `e2631-nand-audit --scan`. If the target slot has no bad-block markers, boot the stock firmware and upload the new `.bin` through `supgrade`. If the target slot has markers, investigate it before flashing.
+3. A fresh installation uses `192.168.50.1`. Set management and Wi-Fi passwords on first login. To return to stock, verify that the stock slot is intact, run `e2631-fwslot switch`, and reboot.
 
-* one WAN + three LAN, all four on the integrated GbE PHYs - no external PHY
-* 256 MiB RAM, 128 MiB SPI-NAND (2 KiB pages / 128 KiB erase blocks, [multiple flash variants](docs/known-issues.md#spi-nand-part-coverage))
-* whole-image A/B slots (0x700000 / 0x2300000, 28 MiB each); slot roles are
-  NOT fixed - cspboot boots "valid header CRC1 + higher serial", ties to slot 0
-* no USB: the vendor kernel has no USB at all, and probing the controller on
-  boards where it is not populated reboots the SoC
-* soft-float userspace: this SoC implements no VFP, so CONFIG_VFP must stay off
-* JFFS2 clean markers go in the data area, not the OOB (patches 029 and 030):
-  SPI-NAND with on-die ECC regenerates page ECC on every program, so a page
-  written twice comes back uncorrectable. Without this the overlay fails to
-  remount and the box is stuck on a read-only root.
-* the kernel command line is compiled in and CONFIG_CMDLINE_FORCE is on: the
-  bootloader passes `root=/dev/mtdblock8 rootfstype=jffs2 init=/bin/sh`,
-  which names the vendor layout and would replace PID 1 with a shell.
+[Release notes](docs/relnotes-v1.9.1.md) · [Bad-block audit and recovery](docs/nand-marker-recovery.md)
 
-## Building it inside WSL
+If extroot is enabled and its prerequisites are met but `/overlay` still fails to mount read-write on the second boot, report a firmware bug. Existing bad-block markers are preserved. Verify suspected false markers before recovering individual blocks. USB is disabled.
 
-For a Linux box with no Windows in the loop, use `scripts/bootstrap.sh` and
-`scripts/build.sh` - they are the portable path and they read the same `.env`. What
-follows is the WSL-specific half of this machine: the same steps, plus the workarounds
-for the network here.
+## Build
 
-The Windows side of this machine has no cross toolchain, WSL does, and
-`wsl/build.sh` runs the same steps CI does against `$E2631_TREE` with this repo at
-`$E2631_KIT`. What differs is the network: no proxy here, and the mirrors that
-answer throttle per connection (kernel.org 73 KB/s, sources.cdn.openwrt.org
-25 KB/s, sources.openwrt.org 14 KB/s, musl.libc.org nothing at all inside a 12 s
-probe). Three things keep that from owning the build:
-
-* `wsl/segdl.sh` fetches every distfile as eight parallel byte ranges and is
-  wired in through `DOWNLOAD_TOOL_CUSTOM` - the only hook scripts/download.pl
-  offers, since its select_tool() prefers curl and never reaches aria2c. The cap
-  is per connection rather than per host, so linux-6.18.55.tar.xz (147 MiB)
-  arrived in about three minutes at ~288 KB/s aggregate, and its sha256 matched
-  the one in the download.pl command line, so the result is byte-exact rather
-  than merely fast. A server that answers a range request with 200 and the whole
-  file (mirrors.huaweicloud.com does) falls back to one connection, otherwise
-  every worker would receive the same bytes.
-* `CURL_OPTIONS="--speed-limit 20000 --speed-time 20"` gives curl a transfer
-  watchdog, which OpenWrt does not set by default, so a mirror that accepts the
-  connection and sends nothing fails over instead of blocking forever. A
-  finished toolchain once sat for five minutes on the 1 MiB musl tarball.
-* `wsl/parget.sh <url> <dl/name> [conns] [sha256]` is the same trick by hand,
-  for a file that has to land before the build is restarted.
-
-`make download` is deliberately not run up front: it walks every package in the
-tree, so it was fetching broadcom-wl and libwebsockets - neither of which this
-build selects - while the selected packages waited.
-
-`wsl/collect.sh <out-dir>` then lays the build out the way the CI artifact does
-(`kernel` / `root` / `e2631.dtb` / `config-6.18` / `e2631-fwslot`), which is
-what `node build/host/release.mjs --dir out/<dir>` packs and screens. The Windows
-drives are mounted inside the distro, so nothing has to be piped over stdio.
-`wsl/INDEX.md` groups the other scripts in there (build path / patch generators /
-witnesses / probes) so the file count does not hide which ones to run.
-
-Publishing is a manual step (the release is created from a local build):
-`node build/host/publish.mjs --tag <t> --bin out/<package>.bin --notes out/<notes>.md`
-creates the Release, uploads the package plus a `SHA256SUMS`, and prints GitHub's own
-asset digest so the upload can be compared with the local sha256. It refuses a file whose
-first 16 bytes are not the four vendor magic words, so a half-packed package cannot be
-published by accident.
-
-One gate gotcha worth knowing: `wsl/inspect-rootfs.sh` used to read `/tmp/finalroot`
-without ever extracting into it, so it reported whatever the previous run had left there --
-it now extracts first. Any "what is really in the rootfs" answer that comes from a
-directory you did not just unpack is a stale answer.
-
-## Choosing the WAN port (any wired port, selected by hand)
-
-The factory calls it "WAN/LAN adaptive": cspd's NetAdapt probes the uplink and then
-reprograms the switch through an ioctl. This port does not touch the switch at all - the
-four ports are four netdevs, so "which port is the WAN" is only **which netdev the wan
-interface is bound to, and that netdev must not be in br-lan**. Reverse-engineering notes:
-[docs/wanlan-adaptive-逆向记录-2026-10-27.md](docs/wanlan-adaptive-逆向记录-2026-10-27.md).
-
-- **Factory layout by default**: `wan` is the uplink, `lan1/lan2/lan3` are in `br-lan`.
-  Nothing runs at boot - no service, no hotplug hook.
-- **Manual only**: `e2631-wanport apply <lan1|lan2|lan3|wan>`, or LuCI's network page.
-  Written to uci, survives a reboot. A target port that currently has link (usually the
-  management cable) is refused unless `--force` is given.
-- **The WAN MAC is pinned** in `e2631_ports.global.wan_mac`, so leases, DUIDs and upstream
-  MAC bindings survive a port move.
-- **Logic self-test on a PC**: `sh scripts/selftest-wanport.sh`.
-
-**Why not automatic**: PPPoE, static and DHCP-less uplinks are undetectable, and an
-automatic switch can lock the operator out (the management port becomes WAN, whose zone
-rejects input). `apply` is the only entry point.
-
-
-## What is deliberately not in here
-
-`out/` stays outside the repository, at `$E2631_WORK` (on this machine
-`D:\AI\Qoder\E2631-OpenWRT\out`): every build directory, packed image, log and one-off
-experiment script. It is 1.1 GB of things that are either regenerable or evidence with a
-filename quoted in `docs/`, and `docs/` says so inline - a path written as `out/xxx.log`
-means that directory, not this repo. `.env` is not in here either (`.env.example` is): it
-is the one file that may name a path from somebody's disk. Also excluded by
-`.gitignore`: `board/harvest-H8.txt` (a 356 MB vendor system harvest),
-`board/backup/` and `board/web/` (mtd and driver dumps, the scraped vendor UI),
-`board/config18.xml` and `board/webcreds.out.txt` (a vendor config export and a deliberate
-grep for password fields - neither belongs on GitHub), and `host/askpass.bat` (a
-git-credential helper whose only job is to hand a token to git).
-
-A note on `host/`: several of those scripts are one-off analyses that read evidence
-files - transcripts, mtd dumps, the vendor config export - which are deliberately not in
-git. They are here because `docs/` cites the numbers they printed, not because they are
-runnable on your machine. The ones that are part of the supported path are
-`release.mjs` (pack + both screens), `verify_pkg.mjs`, `publish.mjs`, `stage.mjs` and
-`test-token-expansion.mjs`; the build-side tools are in `tools/` and `wsl/`.
-
-Two sibling repos of ours are related. `Zlion-Y/e2631-mainline-zx279128s` (mainline
-Linux port) stays a separate effort - it is still where the real "this SoC boots"
-evidence comes from, and since 2026-10-14 it holds nothing but the kernel: the TFTP /
-U-Boot bring-up path it used to ship was retired to that repo's `v0.1.1` tag.
-`Zlion-Y/e2631-openwrt`, the stage-1 initramfs scaffold, has been folded in here: its
-history is the `stage1-scaffold` branch (`git log --oneline stage1-scaffold`), and
-`tools/PROBE.md` - the list of unknowns the first board file was written against - now
-lives on `main` with a status table saying which of those unknowns a flashed board closed
-and which it did not. Everything else on that branch is an older copy of what is here: its
-board DTS, `apply.sh` and seed config predate the slot geometry, the nvmem MAC wiring and
-the JFFS2 patches, and its `tools/*.py` screens were rewritten as `.mjs` because this
-machine has no usable python.
-
-The vendor telnet password is not in here either - and `scripts/secret-scan.sh` is now the gate that keeps it that way, scanning shapes rather than one literal value. Every plan and expect script that used to carry
-it now says ${ZTE_TELNET_PW}, and host/telnet_sh.mjs plus host/stage.mjs expand that from the
-environment and refuse to run without it - verified by host/test-token-expansion.mjs, which
-puts a fake telnet endpoint on 127.0.0.1 and checks the real value arrives on the wire and
-the literal token never does.
+On Linux or WSL, run `make bootstrap`, `make check`, and `make build`. See [BUILD.md](BUILD.md) for dependencies and packaging, and [NOTICE](NOTICE) for third-party materials.
 
 ## Acknowledgements
 
-- **@ghahramani** - the whole H3600 line: [openwrt/openwrt#25469](https://github.com/openwrt/openwrt/pull/25469),
-  the build branch [ghahramani/openwrt, branch `zte-zxhn-h3600`](https://github.com/ghahramani/openwrt/tree/zte-zxhn-h3600),
-  the 24-patch mainline RFC [ghahramani/linux, branch `h3600-linux-rfc`](https://github.com/ghahramani/linux/tree/h3600-linux-rfc),
-  and the [engineering write-up](https://ghahremani.medium.com/resurrecting-isp-e-waste-how-an-ai-breakthrough-unlocked-the-hyperoptic-zte-h3600-ported-modern-60e74c87c11e).
-  The base tree this repository overlays is a mirror of that branch
-  ([`Zlion-Y/openwrt-sanechips-mirror`](https://github.com/Zlion-Y/openwrt-sanechips-mirror), pinned at `db8b8d4`) -
-  without it this port starts from an empty `target/`. Several of its published claims did not survive contact with
-  this board (the `kernel1`/`kernel2` partition names, "erase `kernel1` to get stock back", the `TESTED.md` sha256
-  and its "USB 3.0" line); each is listed with the measurement that closed it in
-  [docs/01-情报汇总与事实核验-2026-10-13.md](docs/01-情报汇总与事实核验-2026-10-13.md).
-  The thanks and the corrections are both meant sincerely.
-- **[@zwzzrl](https://github.com/zwzzrl/zte-e2631-openwrt)** - the other port's hardware
-  iterating fork. A large part of v1.4-v1.8 comes from his device work: the whole manual
-  WAN-port feature (`sbin/e2631-wanport`, the LuCI page, `e2631_ports`, the 14-case offline
-  self-test) with his end-to-end on-device acceptance (wan -> lan3 -> revert), his two real
-  incidents that killed the automatic variant (PPPoE/static uplinks are undetectable, and an
-  auto-switch turned the management port into WAN, whose REJECT input dropped SSH/HTTP),
-  the discovery that hardware flow offload breaks IPv6 TCP (handshake in 1 ms, zero payload)
-  with the `zx_update_traps()`/trap-DMAC mechanism, the wifi-boot re-provision fix, the
-  shipped wireless sections, apply.sh's overlay-removed deletion sync, the rpcd exec bits,
-  and the PPE experiments (external hash table, vendor CLA init registers, 520 slots across
-  five hash tables) plus the warning that a PPE module on AUTOLOAD hangs this board into a
-  serial-only recovery - which is why the FFE control plane ships opt-in, never by default.
-- **[@zwthys-cyber](https://github.com/zwthys-cyber/zte-e2631-openwrt)** - upgrade hardening and
-  CI: strictly parsed mandatory SHA256SUMS, https-only mirrors, a pinned release repository,
-  the upgrade failure-path tests, and the baseline for this repo's two workflows.
-- [cubingmucus998/zte-zx279128s-recon](https://github.com/cubingmucus998/zte-zx279128s-recon) - the public recon
-  material for this SoC. A large share of the first DTB, partition-table and flash facts came from there.
-- **@cnjn** - [linux-mainline-zte-zxslc-sr1010](https://github.com/cnjn/linux-mainline-zte-zxslc-sr1010), prior art
-  on ZX279133 UART reverse-engineering and the mainline patch series. Several E2631 conclusions were only confirmed,
-  or only overturned, against it.
-- [openwrt.style.dev/h3600](https://openwrt.style.dev/h3600/) - the overseas H3600 adaptation record. It answers
-  502 as of 2026-10-15, and it carries three mutually incompatible revert procedures, so treat it as a lead, not an
-  authority.
-- [The 恩山 (right.com.cn) thread on this device](https://www.right.com.cn/forum/thread-8487689-1-3.html) - the
-  Chinese-language community discussion, including the vendor-side behaviour nobody had written down in English.
-- **The OpenWrt and Linux kernel projects**, and the upstream mt76 maintainers (**@nbd168** and co.). We carry exactly
-  one mt76 patch (`overlay/package/kernel/mt76/patches/002-mt7915-use-caldata-file-before-efuse.patch`) and three
-  target patches (`029`/`030` JFFS2-on-SPI-NAND, `031` the PCIe link-retrain gate); everything else is upstream as-is.
-
-If any of the above is wrong or incomplete, the fix belongs in `docs/01-...md` next to the evidence, not in a footnote here.
-
+- [@xdqi](https://github.com/xdqi) (Sheldon Qi) — PPPoE hardware forwarding, coherent DMA for Wi-Fi, and IDM offload. [PR #4](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/4) · [PR #5](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/5) · [PR #6](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/6)
+- [@ghahramani](https://github.com/ghahramani) — H3600 port and the Sanechips build base. [OpenWrt PR #25469](https://github.com/openwrt/openwrt/pull/25469)
+- [@tigaotg](https://github.com/tigaotg) — on-device work on Wi-Fi startup, PL310, and UBIFS extroot. [PR #1](https://github.com/Zlion-Y/zte-e2631-openwrt/pull/1)
+- [@zwzzrl](https://github.com/zwzzrl) — WAN port selection, IPv6 forwarding, and PPE investigation.
+- [@zwthys-cyber](https://github.com/zwthys-cyber) — upgrade verification and CI.
+- [@cubingmucus998](https://github.com/cubingmucus998/zte-zx279128s-recon) and [@cnjn](https://github.com/cnjn) — device tree, partition layout, and related driver research.
+- The OpenWrt, Linux, and mt76 maintainers.
