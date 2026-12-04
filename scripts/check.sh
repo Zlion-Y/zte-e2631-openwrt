@@ -114,13 +114,13 @@ g_aclfast() {	# the fast-path pure logic must compile -Werror and pass its check
 	command -v gcc >/dev/null 2>&1 || { echo "no gcc: the fast-path logic was not compiled here"; return 77; }
 	local D="$E2631_KIT/overlay/target/linux/sanechips/files/drivers/net/ethernet/zte"
 	local t
-	for t in aclfast adm; do
+	for t in aclfast adm qos; do
 		gcc -std=c99 -Wall -Wextra -Werror -I "$D" \
 			-o "$E2631_OUT/$t-test" "$E2631_KIT/tests/test-$t.c" || return 1
 		"$E2631_OUT/$t-test" || return 1
 	done
 }
-run "fast-path logic (ACL crc/bank + ADM buckets, -Werror)" g_aclfast
+run "fast-path logic (ACL/ADM/QOS decode, -Werror)" g_aclfast
 g_preflight() {
 	local F="$E2631_OUT/fixture/fixture.bin"
 	command -v busybox >/dev/null 2>&1 || { echo "no busybox: the preflight script is not ash-checked"; return 77; }
