@@ -55,12 +55,34 @@ static void test_reg_layout(void)
 	      "queue window end 0x%x", ZX_SCH_REG_QUEUE + ZX_SCH_QUEUES - 1);
 }
 
+static void test_red_decode(void)
+{
+	CHECK(zx_red_cfg_bits(0x1f) == 0x1f, "red cfg bits");
+	CHECK(zx_red_cfg_bits(0x20) == 0, "red cfg bit5 leaked");
+	CHECK(zx_red_thd_lo(0xffff) == 0xffff, "red thd lo");
+	CHECK(zx_red_thd_hi(0x7fff0000) == 0x7fff, "red thd hi");
+	CHECK(zx_red_thd_hi(0x80000000) == 0, "red thd bit31 leaked");
+	CHECK(zx_red_prob(0x1fff) == 0x1fff, "red prob");
+	CHECK(zx_red_prob(0x2000) == 0, "red prob bit13 leaked");
+}
+
+static void test_mc_window(void)
+{
+	/* 组播表 49 槽、stride 1，必须落在 4 MiB 映射内 */
+	CHECK(ZX_MC_SLOTS == 49, "mc slots");
+	CHECK(ZX_MC_REG_W0 + ZX_MC_SLOTS < 0x400000, "mc w0 window");
+	CHECK(ZX_MC_REG_FLAG + ZX_MC_SLOTS < 0x400000, "mc flag window");
+	CHECK(ZX_MC_REG_EXT + 9 < 0x400000, "mc ext window");
+}
+
 int main(void)
 {
 	test_sch_decode();
 	test_qmg_decode();
 	test_rate_unit();
 	test_reg_layout();
+	test_red_decode();
+	test_mc_window();
 
 	if (fails) {
 		printf("qos: %d failure(s)\n", fails);
