@@ -1,0 +1,140 @@
+# tm.ko 的 ACL fast-L3 session（静态还原，未上机）
+
+> 状态：**仅静态分析**。没有任何真机验证，不要据此直接打开硬件转发。
+> 基线：原厂固件解压内核（Linux 4.1.25，8B8 构建）用 `vmlinux-to-elf` 重建
+> kallsyms；`tm.ko` / `switch.ko` 用 llvm-objdump + capstone 交叉核对。
+
+## 1. 这条路径是什么
+
+`re/ffe/NOTES.md` 记录的 IPv6 卸载是 FFE 学习 → `npu_cap_nat6` 插件 → PPE
+分类器。厂商还有第二条独立路径，在 `tm.ko` 里：**ACL fast-L3 session**。
+它不经过 PPE，而是把一条流的匹配信息压成 60 字节表项，直接写进 TM 块的
+ACL 哈希表（520 项 × 60 B），硬件按 CRC 桶命中后直接转发。
+
+v4 和 v6 走同一套代码，差别只在 key 长度和「IPv6 next header +40」的偏移。
+
+## 2. 调用链（符号来自该构建的 kallsyms）
+
+```
+（vmlinux 侧，PPE/NPU 路径，NOTES.md 已述）
+ipv6_tcp_insert_flow -> ipv6_tcp_create_npu_flow -> __ffe_npu_create_flow
+                     -> npu_cap_nat6_front_create
+
+（tm.ko 侧，本文记录的路径）
+zte_api_fast_l3_session_add          tm.ko+0x5ce74
+  cla_list_hash_addr_gen             tm.ko+0x71a0   key(40B) -> CRC32
+  tm_findFastIdxByTuple                             bucket + key -> 逻辑索引
+  tm_acl_setMtchInfo.constprop.52    tm.ko+0x5781c  填 192B rule 的匹配段
+  tm_acl_get_fastHashRule            tm.ko+0x48ec8  rule -> 60B 表项
+  cla_set_hash_table                 tm.ko+0x5a24
+    cla_set_indirect_rw_cmd          tm.ko+0x44c    -> 0x0E3005
+    cla_set_indirect_rw_data         tm.ko+0x5b8    -> 0x0E3007
+  tmOnuRegWrite                      tm.ko+0x3609c  28B 描述符表驱动
+```
+
+## 3. 哈希与桶
+
+`crc32` 是非反射变体，多项式 `0x04C11DB7`，表在 `.data+0xa7c`，初值 0：
+
+```c
+crc = 0;
+for (i = 0; i < 40; i++)
+        crc = tab[(crc >> 24) ^ key[i]] ^ (crc << 8);
+bucket = crc & 0x1ff;          /* 512 个桶 */
+```
+
+key 40 B = `rule+0x04` 起：源地址 16 + 目的地址 16 + 源端口 2 + 目的端口 2 +
+协议/标志 4。
+
+注意：`get_flowidx`（tm.ko+0x5cc84）是另一张 1024×48 B 的**软件**表
+（`base+0xa68`，线性探测 `(idx+1)&0x3ff`），和这里的硬件表不是一回事。
+
+## 4. 表几何与寄存器
+
+| 逻辑索引 | bank | bank 内偏移 |
+|---:|---:|---:|
+| 0..255 | 2 | idx |
+| 256..383 | 3 | idx-256 |
+| 384..447 | 4 | idx-384 |
+| 448..511 | 5 | idx-448 |
+| 512..519 | 6 | idx-512 |
+
+间接口（由 `tmOnuRegWrite` 的 28 B 描述符表驱动）：
+
+| ID | 地址 | mask | 槽数 | 用途 |
+|---:|---:|---:|---:|---|
+| 0 | `0x0E3005` | `0x0FFFFFFF` | 1 | 命令字 |
+| 1 | `0x0E3006` | `0x00000001` | 1 | 状态 bit0 |
+| 2 | `0x0E3007` | `0xFFFFFFFF` | 17 | 数据口 |
+
+写一条表项：
+
+```c
+/* 等状态位清零，最多轮询 19 次 */
+while (readl(base + 0x0e3006) & 1)
+        cpu_relax();
+writel((0u << 27) | (bank << 22) | bank_off, base + 0x0e3005);  /* op=0：写 */
+for (i = 14; i >= 0; i--)
+        writel(((u32 *)entry)[i], base + 0x0e3007 + i);
+```
+
+另有 3 个直写寄存器（同一 TM 块）：
+
+| 偏移 | 来源 | 位域 |
+|---:|---|---|
+| +0xaa0 | rule+0x70 | `[23:16]=L3[1]&0xf, [15:8]=L3[2], [7:0]=L3[3]` |
+| +0xaa4 | rule+0x6c | `[7:4]=L3[0]&0xf, [3:0]=L3[1]>>4` |
+| +0xaa8 | rule+0x74 | TTL / hop limit |
+
+## 5. 60 B 表项
+
+`+0x00..+0x12` 由 `tm_acl_get_fastHashRule` 里的 `strb`/`bfi` 序列逐条重放得到；
+`+0x13` 起是 80 B `memcpy(rule+0x60)` 之后的分段重组（`sp+0x18 ↔ rule+0x60`）。
+
+| 偏移 | 宽度 | 内容 |
+|---:|---:|---|
+| +0x00 | 1 | `[7]=rule[0xb0]&1, [6]=1, [5:3]=(rule[0xb1]&7)<<3, [2]=1, [1:0]=rule[0x18]&3` |
+| +0x01 | 1 | `[7:4]=rule[0xb2]&0xf, [3:0]=(rule[0xb0]>>1)&0xf` |
+| +0x02 | 1 | `(u16@rule[0xb2] >> 4) & 0xff` |
+| +0x03 | 1 | `((third_arg & 0x7f) << 1) | 1` |
+| +0x04 | 1 | `(third_arg >> 7) & 0xff` |
+| +0x05 | 1 | 位域，语义未定（见 §6） |
+| +0x06 | 1 | `((old&0x1f) | (r11<<5) | 0x10)`，再 `bfi rule[0xb1] bit1..3`，`|1` |
+| +0x07 | 1 | `((u16@rule[2] ± 40) >> 3) & 0xff`（IPv6 +40，其它 -40） |
+| +0x08 | 1 | `((r1&0xf)<<4) | 8 | (ubfx(r12,11,3))` |
+| +0x09 | 1 | `((old&~3) | (r1>>4) | 4) & 7` |
+| +0x0a | 1 | 0 |
+| +0x0b | 1 | `((rule[0]&1)<<7) | ((rule[0xb8]&0x1f)<<2)` |
+| +0x0c | 1 | `(rule[0]>>1) & 0x1f` |
+| +0x0d | 1 | 0 |
+| +0x0e | 1 | `(rule[0x1c]&4) ? ((rule[1]&7)<<6) : 0` |
+| +0x0f | 1 | `(rule[0x1c]&4) ? ((rule[1]&7)>>2)&1 : 0` |
+| +0x10 | 1 | `0x40 | ((rule[0x10]&1)<<5)` |
+| +0x11 | 1 | 0 |
+| +0x12 | 1 | `0x10 | ((rule[0x10]==0)<<2)`，bit3 清 0 |
+| +0x13 | 2 | `rule[0x7b] << 8`（大端半字） |
+| +0x15 | 16 | 值/掩码块，来自 `rule+0x68..0x77`（**不是** 16 B 全地址） |
+| +0x25 | 16 | 值/掩码块，来自 `rule+0x88..0x97`（当前路径全 0） |
+| +0x35 | 2 | 源端口，来自 `rule+0xa8` |
+| +0x37 | 2 | 目的端口，来自 `rule+0xaa` |
+| +0x39.. +0x3b | 3 | 0 |
+
+其中 `r1 = ((rule[5]<<5)&0x20) | (rule[4]&0x1f)`，
+`r12 = (u16@rule[2] ± 40) & 0xffff`，`r11 = r12 & 7`。
+
+## 6. 未决（上机前必须闭环）
+
+1. `0x0E3005` 的 `op=1` 是读还是写（`op=0` 已确认为写）。**没有可靠读回就没有自检**。
+2. `tm_findFastIdxByTuple` 的冲突探测/淘汰纪律（线性探测？LRU？满表行为？）。
+3. 表项 `+0x05`/`+0x06` 的位语义；`+0x03/+0x04` 里 15 bit 的 `third_arg`
+   在硬件侧指向什么（疑为会话/间接索引）。
+4. `rule+0x80`/`rule+0xa0`（16 B 全地址）在整个 `.text` 里**没有写入方**；
+   结合 `tm_acl_setMtchInfo` 显式写 `0xff` 的行为，判断完整五元组只参与 CRC
+   选桶，硬件表项只存「部分键 + `0xff` 通配 + 端口」。此判断未经真机确认。
+
+## 7. 为什么不直接写成驱动
+
+和 `NOTES.md` 里 IPv6 的结论一致：字段填错不会报错，只会静默丢包或错转发；
+而 `0x0E3006` 只有 1 bit 状态，没有可靠的读回路径。没有读回校验就上硬件，
+故障表现和「IPv6 本身不通」无法区分。所以这里只记录已确证的结构，
+不提供可编译驱动。
