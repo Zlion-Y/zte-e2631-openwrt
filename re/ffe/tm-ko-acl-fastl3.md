@@ -435,6 +435,60 @@ tmOnuRegWrite(76, word2, idx, ...)         /* 0x0E2009 */
 - 这就是「L2/组播 flush 联动」缺口的实体：软件侧改了 MDB 之后，
   这里没有对应的 add/del，硬件表就会和软件表脱节。
 
+## 16. QoS / ADM 的四块硬件
+
+tm.ko 里 QoS 不是一块，而是四张寄存器表 + 一套分类入口：
+
+| 表符号 | `.data` | 基址 | 作用 |
+|---|---:|---:|---|
+| `AdmRegTable` | 0x3c90 | `0x0E5000` | 令牌桶（policer） |
+| `SchRegTable` | 0x6b48 | `0x0D5000` | 调度器（SP/WRR） |
+| `QmgRegTable` | 0x6dbc | `0x0D3000` | 队列管理 |
+| `RedRegTable` | 0x70d4 | `0x0D1000` | RED / WRED |
+
+### 16.1 ADM（准入/限速）
+
+- 间接窗口：`0x0E5005` 命令、`0x0E5006` 状态 bit0、`0x0E5007..0x0E500A`
+  数据口（**4 个字**，比 ACL 的 15 字短）。
+- 桶索引 0..31（`adm_set_bucket_c` 里 `cmp idx,#31`），值是 28 bit
+  （`0x0FFFFFFF`），每次写前 `adm_get_ind_acc_done` 轮询 19 次。
+- 每桶分散在数据口 word 0/1/2 上（`adm_set_ind_acc_data(0/1/2, ...)`），
+  对应 C 桶 / E 桶 / 填充时间三组参数。
+- 控制位（各自独立寄存器）：
+  `adm_set_policing_enable`、`adm_set_color_enable`、`adm_set_credit_cmp_mode`、
+  `adm_set_flow_stc_mode`、`adm_set_turnon_enable`、`adm_set_spend_byte_cfg`、
+  `adm_set_protocol_pkt_map`、`adm_set_one_second`。
+- 统计：`adm_get_pkt_stastc`、`adm_get_*_drop_protocal_packtcnt` 等。
+
+这是标准的双桶三色标记：C（承诺）+ E（超额）+ 填充时间 + 色彩模式。
+
+### 16.2 SCH / QMG / RED
+
+- SCH：`0x0D5000` bit0..9 是 10 个队列的优先级/SP 使能，`0x0D5001`
+  是 32 位调度掩码，`0x0D5002[7:0]` 是权重/门限。
+- QMG：`0x0D3000[12:0]`/`[25:13]` 是两组 13 位队列门限，`0x0D3001/2/3`
+  是开关与门限，`0x0D3011..0x0D3018` 是队列统计计数器。
+- RED：`0x0D1001` 的 bit0..4 是 RED 开关组合，`0x0D1005` 高低两半是
+  上/下门限，`0x0D1007` 是 5 槽参数表，`0x0D1010[12:0]` 是丢弃概率。
+
+### 16.3 控制面
+
+- 内核侧：`CSPKernel_QoS_QueueRun`（0xc040f578）、
+  `CSPKernel_skb_SelectQueue`（0xc040f4b8）、`CSPKernelQoSRateLimitIoctl`、
+  `QoSMACRateLimit{Add,Del}`。
+- FFE 侧：`ffe_qos_ioctl_event`、`ffe_qos_notify_handler`（注册到 FFE 的
+  事件链，流表变化时联动）。
+- 配置面：`zte_api_sw_qos_{set,get}_port_schedule`、
+  `zte_api_sw_qos_{add,del}_port_streamselect`、`zte_api_sw_qos_get_availbktid`。
+
+### 16.4 现状
+
+四块硬件目前**一块都没有实现**：仓库没有 SCH/QMG/RED/ADM 的任何寄存器写入，
+也没有 SQM/qdisc 对接。要做的最小闭环是：先只做 ADM 的 32 个桶
+（端口限速），因为它的窗口和数据口语义与 ACL 表同构，反汇编已经给全；
+SCH/QMG 属于队列调度，改错会直接影响所有流量，风险比 ADM 高得多。
+
+
 
 
 
