@@ -84,4 +84,42 @@ static inline uint64_t zx_qos_kbps_to_bps(uint32_t kbps)
 	return (uint64_t)kbps * 1000ull;
 }
 
+/* ---- IPv6 组播表（tm.ko sbragRegTable id 72..78，§15） ---- */
+#define ZX_MC_SLOTS		49
+#define ZX_MC_REG_W0		0x0e219c	/* 第一字数组，stride 1 */
+#define ZX_MC_REG_W1		0x0e21cc	/* 第二字数组 */
+#define ZX_MC_REG_VLAN		0x0e2200	/* 每槽一字节 */
+#define ZX_MC_REG_FLAG		0x0e2230	/* 每槽一字节 */
+#define ZX_MC_REG_DATA0		0x0e2007	/* 三字数据口 */
+#define ZX_MC_REG_CTRL		0x0e2360
+#define ZX_MC_REG_EXT		0x0e2361	/* 9 槽 x 3 字节 */
+
+/* ---- RED（RedRegTable，§16.2） ---- */
+#define ZX_RED_REG_CFG		0x0d1001	/* bit0..4 开关 */
+#define ZX_RED_REG_THD		0x0d1005	/* [30:16] 上, [15:0] 下 */
+#define ZX_RED_REG_EN		0x0d1006	/* bit0 */
+#define ZX_RED_REG_TABLE	0x0d1007	/* 5 槽 */
+#define ZX_RED_TABLE_SLOTS	5
+#define ZX_RED_REG_PROB		0x0d1010	/* [12:0] */
+
+static inline uint32_t zx_red_cfg_bits(uint32_t v)
+{
+	return v & 0x1fu;
+}
+
+static inline uint32_t zx_red_thd_lo(uint32_t v)
+{
+	return v & 0xffffu;
+}
+
+static inline uint32_t zx_red_thd_hi(uint32_t v)
+{
+	return (v >> 16) & 0x7fffu;
+}
+
+static inline uint32_t zx_red_prob(uint32_t v)
+{
+	return v & 0x1fffu;
+}
+
 #endif /* _ZX_QOS_H */
