@@ -345,6 +345,42 @@ IPv6（40 B）之后，正好是 TCP 头位置。
 所以 `switch.ko` 里那几行 `ldrb key[7]` / `key[9]` / `key[0xa]` 不是「层标签」，
 而是**头部快照内的偏移**；bit0 是「本层无效」标记，真正使用时应为偶数。
 
+## 13. IPv6 分类器盘点
+
+`switch.ko` 里有 8 张静态 cap 表（`nm` 标成 `D`，每条 44 B），安装到
+`g_sw_cap` 的固定槽位：
+
+| 符号 | `.data` 偏移 | 用途 |
+|---|---:|---|
+| `npu_ipv6_l3tcpup_cap` | 0xa14 | v6 TCP 上行单播 |
+| `npu_ipv6_l3udpup_cap` | 0xa40 | v6 UDP 上行 |
+| `npu_ipv6_l3tcpdown_cap` | 0xa6c | v6 TCP 下行 |
+| `npu_ipv6_l3udpdown_cap` | 0xa98 | v6 UDP 下行 |
+| `npu_ipv4_l3tcpup/down_cap` | 0xac4 / 0xb1c | v4 对照 |
+| `npu_ipv6_l2up/down_cap` | 0xb74 / 0xba0 | v6 二层桥接 |
+| `npu_ipv6_mc_down_cap` | 0x964 | v6 组播 |
+
+三条结论：
+
+1. **v6 单播没有独立硬件引擎。** `npu_drv_create_flow` 的 v6 分支
+   （`tst flow+0x28, #0x700`）只做一件事：把 124 B 描述符的 `+0x0c` 置 1
+   （v4 置 0），随后走**同一张 ACL fast-L3 表**——`hf_set_l3_entry` →
+   `sw_acl_l3_hardfast_session_add` → 168 B 表项 → tm.ko 60 B 表项。
+   也就是说「IPv6 分类器」= §9–§12 已经还原完的那条链 + v6 地址字段，
+   不存在第二套寄存器序列。
+2. **v6 组播走另一张表。** `tm_ipv6table_add_set / delete_set / lookup_get`
+   （tm.ko 导出），调用点是 `drv_add_mld_addr_gpon_sfu`（0xf65c）和
+   `drv_del_igmp_addr_gpon_sfu`（0xeac0）——这是 MLD/IGMP 的组播地址表，
+   与单播分类器无关。
+3. **8 张 cap 本身是字段描述表，不是函数指针**：内容是一组小整数
+   （`0x14/0x18/0x1c/0x1d/0x1e/0x1f`），up 与 down 只差一个字节
+   （`0x1d` vs `0x1e`），说明它们是同一套 ACL 字段提取器的方向变体。
+
+**未解**：cap 表的消费函数（谁按这些偏移去填 168 B 表项）还没定位到，
+因此这几个字节的语义仍属推断；但结论 1 已经把 v6 单播的硬件路径钉死，
+实现时不需要依赖 cap 表。
+
+
 
 
 
