@@ -399,6 +399,43 @@ IPv6（40 B）之后，正好是 TCP 头位置。
 之前，任何自动下的表项都可能变成静默丢包。这个模块的用途就是让那次
 真机校验有东西可跑。
 
+## 15. IPv6 组播（MLD）硬件表
+
+组播走的不是上面的 ACL 表，而是 tm.ko 里一张独立的 **49 槽表**。
+入口是 `tm_ipv6table_add_set`（0x3bfcc）→ `sbrg_add_ipv6table`（0xf004），
+后者用 `tmOnuGlbRegValidation` 的全局描述符表（`.data+0x1aec`）访问寄存器：
+
+| 描述符 id | 寄存器 | mask | 槽数/步长 | 用途 |
+|---:|---:|---:|---|---|
+| 72 | `0x0E219C` | `0xFFFFFFFF` | 49 × 1 | 第一字数组 |
+| 73 | `0x0E21CC` | `0xFFFFFFFF` | 49 × 1 | 第二字数组 |
+| 74 | `0x0E2200` | `0xFF` | 49 × 1 | 每槽一字节（VLAN？） |
+| 75 | `0x0E2230` | `0xFF` | 49 × 1 | 每槽一字节（标志？） |
+| 76/77/78 | `0x0E2007/8/9` | `0xFFFFFFFF` | 1 | 三字数据口 |
+| 79 | `0x0E2360` | `0xFFFF` | 1 | 控制 |
+| 80..87 | `0x0E2361..68` | `0xFFFFFF` | 9 × 1 | 每槽扩展 |
+
+写一条组播表项的序列（`sbrg_add_ipv6table` 0xf3e4–0xf44c）：
+
+```
+sbrg_set_indreg_wr_cfg(sel, data, ...)     /* 选目标槽 */
+tmOnuRegWrite(78, word0, idx, ...)         /* 0x0E2007 */
+tmOnuRegWrite(77, word1, idx, ...)         /* 0x0E2008 */
+tmOnuRegWrite(76, word2, idx, ...)         /* 0x0E2009 */
+```
+
+索引由 `sbrg_hash`（0xc4b8）算：输入按类型取 76/268/60 字节，用一张
+16 位查表（`LANCHOR1+24`）做逐字节混合，结果取低 **10 bit**。
+
+要点：
+
+- 组播是**独立硬件表**（49 槽、三字表项），与 §9–§13 的 ACL 单播表无关；
+- 上游方向由 `drv_add_mld_addr_gpon_sfu`（0xf65c）/ `drv_del_igmp_addr_gpon_sfu`
+  （0xeac0）驱动，属 MLD/IGMP snooping 的硬件落点；
+- 这就是「L2/组播 flush 联动」缺口的实体：软件侧改了 MDB 之后，
+  这里没有对应的 add/del，硬件表就会和软件表脱节。
+
+
 
 
 
