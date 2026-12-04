@@ -266,5 +266,50 @@ npu_drv_create_flow             switch.ko+0x14334   r4 = FFE 交下来的 npu fl
   switch.ko 侧的建表用的是同一套键，不存在两份解析。
 - `desc+0x0c` 是 0/1 布尔而非 `AF_*` 常量，见 §9。
 
+## 11. npu flow 对象的分配与填充
+
+`__ffe_npu_create_flow(drv, flow)`（`0xc041d424`）里的 `flow` 不是 128 B 学习槽，
+而是 `ffe_general_alloc_flow`（`0xc0413670`）单独分配的对象。初始化就发生在这个函数里：
+
+| flow 偏移 | 初值 | 说明 |
+|---:|---|---|
+| +0x10 | key 缓冲 A | `ffe_init_flow_key(key, -1)` 填层标签；有源键时再 `ffe_copy_flow_key` |
+| +0x14 | key 缓冲 B | 同上；`ffe_learn_pkt` 的复制目标 |
+| +0x18 | `*(0xc061e0a0)` | 全局时间/上下文值 |
+| +0x24 | 48 B shared 块 | `sharedata_alloc` + memzero |
+| +0x28 | `0x01000000` | 能力/方向位（bit24）；之后由 cap 逻辑置 `0x700`（IPv6）等 |
+| +0x34 | 分配入参 | 128 B 协议槽指针，`ffe_learn_pkt` 用它做身份比较 |
+| +0x38/+0x3c | `&flow->0x38` | list_head 自环 |
+| +0x68 | 92 B proto_state | `sharedata_alloc` + memzero，`state+0x42 = 16` |
+| +0xa4/+0xa6 | 0 / `*(u16*)(全局+340)` | |
+
+学习侧的填充在 `ffe_learn_pkt`（`0xc04130f8`）：
+
+1. 取 per-CPU 签名区（`[全局]+0x9c`），用 `0x01010101` 掩码初始化 16 B 签名；
+2. 遍历协议层（id ≤ 15，描述符 `+ id*0x40`），调用 parse 回调 `[desc+8]`；
+3. 与学习槽表（`[全局]+4 + id*0x80`，128 B 步长）比较身份（`flow+0x34`）；
+4. 命中后 `ffe_copy_flow_key(flow->[0x14], sig)`，再尾调用槽的 learn 回调
+   `(*[flow+0x34 + 0x40])`。
+
+创建侧（`__ffe_npu_create_flow`）：
+
+```
+npu_filter_frontend_hook(flow, 0, 2)
+drv->[0x10](drv, flow)          -> switch.ko npu_drv_create_flow
+drv->[0x40]++                   成功计数
+npu_filter_backend_hook(flow, 0, 2)
+if (!(flow->0x7c & 1) && drv->[0x24]) drv->[0x24](drv, flow)
+```
+
+顺带修正 `ffe-reconstructed.h` 里的 `struct ffe_flow_slot`：`+0x10/+0x14` 是
+**key 缓冲指针**（不是 `sig[4]` 的延续，`sig` 在 key 缓冲里），`+0x24` 是 48 B
+shared 块，`+0x34` 是 128 B 协议槽指针（不是 u64 id），`+0x68` 是 92 B
+proto_state 指针。
+
+**未定**：key 缓冲内部的字节语义。`switch.ko` 把 `key[7]` 当 L3 偏移、
+`key[9]/[0xa]` 当 L4 偏移用；但 `ffe_init_flow_key` 在这里填的初值是层标签
+`0x10+i|1`，两者如何衔接还没对上，需要真机或更细的 parse 回调跟踪。
+
+
 
 
