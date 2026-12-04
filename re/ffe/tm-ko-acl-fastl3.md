@@ -138,3 +138,55 @@ for (i = 14; i >= 0; i--)
 而 `0x0E3006` 只有 1 bit 状态，没有可靠的读回路径。没有读回校验就上硬件，
 故障表现和「IPv6 本身不通」无法区分。所以这里只记录已确证的结构，
 不提供可编译驱动。
+
+## 8. 附：`npu_cap_nat6` 其实是分类器，没有寄存器序列
+
+`NOTES.md` 把 `npu cap 各 front/backend 的寄存器序列` 列为未还原。实际拆下来，
+`npu_cap_nat6` 这一支**没有寄存器可写**，它只做键匹配：
+
+- 能力表 `npu_cap_filter_array`（`0xc06622d8`，4 项，步长 `0x28`）第 4 项：
+  `+0x00` 名字 `"flow_ipv6_nat_filter"`，`+0x0c` = `npu_cap_nat6_front_create`
+  （`0xc041e62c`），`+0x1c` = 2，`+0x20` = 400；**`+0x10/+0x14`（backend）为 0**。
+- `npu_cap_nat6_front_create` 全长 `0x37c`，只调用 `__memzero` / `memcmp`，
+  **没有一次 MMIO，也没有调用任何驱动 ops**。
+- 它做的是：把「NAT 前」和「NAT 后」两套键各拼成 16 B，比较地址是否变了。
+
+```c
+struct nat6_cap_key {      /* 16 B，pre / post 各一份，放在栈上 */
+        u8 *src;           /* L3 + 8  （IPv6 源地址） */
+        u8 *dst;           /* L3 + 24 （IPv6 目的地址） */
+        u16 sport;         /* TCP/UDP 头 +0 */
+        u16 dport;         /* TCP/UDP 头 +2 */
+        u8  proto;         /* L3 + 6（next header） */
+        u8  tc;            /* IPv6 traffic class，见下 */
+        u16 pad;
+};
+/* tc = ((L3[0] & 0xf) << 4) | (L3[1] >> 4)；非 TCP/UDP 时端口置 0 */
+```
+
+判定（返回 1 = 这条流需要 NAT6 能力）：
+
+```c
+if (!(flow->0x28 & 0x700))            return 0;
+if (memcmp(pre->dst, post->dst, 16))  goto differ;
+if (memcmp(pre->src, post->src, 16))  goto differ;
+return 0;
+differ:
+flow->0x7c &= ~1;
+return 1;
+```
+
+所以真正的写表在 NPU 驱动侧（`switch.ko`），链路是：
+
+```
+npu_hff_register            switch.ko+0x11e94
+  <- l3_hardfastReg          switch.ko+0x27ec   注册 4 个回调 + 4 个 0x14 常量
+       hf_set_l3_entry       switch.ko+0x2f64
+         sw_acl_l3_hardfast_session_add  switch.ko+0x28e0   构造 168 B 表项
+           hf_del_l3_entry / hf_query_l3_status / hf_entry_police2
+```
+
+也就是说 v6 的硬件写表用的是**同一套 168 B ACL session 表项**（`sw_acl_l3_hardfast_session_add`
+开头就是 `memzero(entry, 168)`），vmlinux 侧并不存在第二套寄存器序列。
+`npu_cap_*` 层的作用只是决定「这条流该不该交给驱动」，不碰硬件。
+
