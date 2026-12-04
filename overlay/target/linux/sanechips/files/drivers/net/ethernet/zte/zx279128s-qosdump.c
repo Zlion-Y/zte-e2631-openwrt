@@ -84,6 +84,43 @@ static int qos_show(struct seq_file *s, void *v)
 		seq_printf(s, "    s%d = %u\n", i,
 			   readl(tm_base + ZX_QMG_REG_STAT0 + i * 2));
 
+	seq_printf(s, "RED\n");
+	ctrl = readl(tm_base + ZX_RED_REG_CFG);
+	seq_printf(s, "  cfg(0x%05x) = 0x%08x  bits=0x%02x\n",
+		   ZX_RED_REG_CFG, ctrl, zx_red_cfg_bits(ctrl));
+	cfg1 = readl(tm_base + ZX_RED_REG_THD);
+	seq_printf(s, "  thd(0x%05x) = 0x%08x  lo=%u hi=%u\n",
+		   ZX_RED_REG_THD, cfg1, zx_red_thd_lo(cfg1), zx_red_thd_hi(cfg1));
+	cfg2 = readl(tm_base + ZX_RED_REG_EN);
+	seq_printf(s, "  en(0x%05x) = 0x%08x  bit0=%d\n",
+		   ZX_RED_REG_EN, cfg2, cfg2 & 1);
+	for (i = 0; i < ZX_RED_TABLE_SLOTS; i++)
+		seq_printf(s, "  t%d(0x%05x) = 0x%08x\n", i,
+			   ZX_RED_REG_TABLE + i,
+			   readl(tm_base + ZX_RED_REG_TABLE + i));
+	cfg1 = readl(tm_base + ZX_RED_REG_PROB);
+	seq_printf(s, "  prob(0x%05x) = 0x%08x  value=%u\n",
+		   ZX_RED_REG_PROB, cfg1, zx_red_prob(cfg1));
+
+	/*
+	 * IPv6 组播表：描述符表里 stride=1，所以按 vendor 的取址方式
+	 * (base + stride*idx) 读 49 个位置；数据口是三字 0x0E2007..9。
+	 */
+	seq_printf(s, "MC6\n");
+	seq_printf(s, "  data 0x%05x.. = %08x %08x %08x\n", ZX_MC_REG_DATA0,
+		   readl(tm_base + ZX_MC_REG_DATA0),
+		   readl(tm_base + ZX_MC_REG_DATA0 + 1),
+		   readl(tm_base + ZX_MC_REG_DATA0 + 2));
+	seq_printf(s, "  ctrl(0x%05x) = 0x%08x\n", ZX_MC_REG_CTRL,
+		   readl(tm_base + ZX_MC_REG_CTRL));
+	for (i = 0; i < ZX_MC_SLOTS; i++) {
+		seq_printf(s, "  %02d: w0=%08x w1=%08x vlan=%02x flag=%02x\n", i,
+			   readl(tm_base + ZX_MC_REG_W0 + i),
+			   readl(tm_base + ZX_MC_REG_W1 + i),
+			   readb(tm_base + ZX_MC_REG_VLAN + i),
+			   readb(tm_base + ZX_MC_REG_FLAG + i));
+	}
+
 	return 0;
 }
 
