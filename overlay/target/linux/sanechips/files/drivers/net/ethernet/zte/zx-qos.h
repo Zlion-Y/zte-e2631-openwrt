@@ -84,15 +84,17 @@ static inline uint64_t zx_qos_kbps_to_bps(uint32_t kbps)
 	return (uint64_t)kbps * 1000ull;
 }
 
-/* ---- IPv6 组播表（tm.ko sbragRegTable id 72..78，§15） ---- */
-#define ZX_MC_SLOTS		49
-#define ZX_MC_REG_W0		0x0e219c	/* 第一字数组，stride 1 */
-#define ZX_MC_REG_W1		0x0e21cc	/* 第二字数组 */
-#define ZX_MC_REG_VLAN		0x0e2200	/* 每槽一字节 */
-#define ZX_MC_REG_FLAG		0x0e2230	/* 每槽一字节 */
+/* ---- IPv6 组播表（tm.ko sbragRegTable id 72..78，§15） ----
+ *
+ * 注意：sbrg_add_ipv6table 里索引是 hash<<2（字对齐），说明数组按 4 B
+ * 步长访问；但描述符表写的 stride=1（字节）。两者不一致，且 49 槽按 4 B
+ * 展开会越过相邻数组，所以这里不做逐槽解码，只 dump 原始窗口，
+ * 由真机数据决定哪种解释成立。
+ */
+#define ZX_MC_WIN_START		0x0e2180
+#define ZX_MC_WIN_WORDS		56		/* 0x0E2180..0x0E225C */
 #define ZX_MC_REG_DATA0		0x0e2007	/* 三字数据口 */
 #define ZX_MC_REG_CTRL		0x0e2360
-#define ZX_MC_REG_EXT		0x0e2361	/* 9 槽 x 3 字节 */
 
 /* ---- RED（RedRegTable，§16.2） ---- */
 #define ZX_RED_REG_CFG		0x0d1001	/* bit0..4 开关 */
