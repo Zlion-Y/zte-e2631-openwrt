@@ -380,6 +380,26 @@ IPv6（40 B）之后，正好是 TCP 头位置。
 因此这几个字节的语义仍属推断；但结论 1 已经把 v6 单播的硬件路径钉死，
 实现时不需要依赖 cap 表。
 
+## 14. 参考实现：zx279128s-aclfast（默认关闭）
+
+仓库里带了一份最小实现，只做“把表项写进去 / 看状态”，不接 flowtable：
+
+- `files/.../zte/zx-aclfast.h` —— 纯逻辑：非反射 CRC-32（poly `0x04C11DB7`）、
+  512 桶、520 槽的 bank 映射、命令字拼装、hex 解析。无内核依赖，
+  因此可以在主机上编译测试。
+- `files/.../zte/zx279128s-aclfast.c` —— `CONFIG_ZX_ACLFAST` 模块，默认
+  `enable=0`；映射 tm 块后提供 `/proc/zx-aclfast`：`status`、`bank`、`crc`、
+  `cmd`、`write`、`hdr`。未显式 `enable=1` 时所有写操作返回 `-EPERM`。
+- `patches-6.18/036-...patch` —— 只加 Kconfig（默认 n）和 Makefile 一行。
+- `tests/test-aclfast.c` —— 主机单测，已接进 `scripts/check.sh`
+  （`ACL fast-L3 logic (crc/bank/cmd, -Werror)`）；其中 CRC 表头
+  用厂商 `.data+0xa7c` 的前三项（`0`、`0x04c11db7`、`0x09823b6e`）做锚点。
+
+之所以不自动建流：`0x0E3006` 只有 1 bit 状态，没有读回；在拿到真机读回证据
+之前，任何自动下的表项都可能变成静默丢包。这个模块的用途就是让那次
+真机校验有东西可跑。
+
+
 
 
 
