@@ -109,6 +109,18 @@ run "shell syntax (bash -n)" g_shell
 run "javascript (node --check)" g_js
 run "device scripts (busybox ash)" g_ash
 run "slot tool (-Werror, parse, reject)" g_slot_tool
+
+g_aclfast() {	# the fast-path pure logic must compile -Werror and pass its checks
+	command -v gcc >/dev/null 2>&1 || { echo "no gcc: the fast-path logic was not compiled here"; return 77; }
+	local D="$E2631_KIT/overlay/target/linux/sanechips/files/drivers/net/ethernet/zte"
+	local t
+	for t in aclfast adm qos; do
+		gcc -std=c99 -Wall -Wextra -Werror -I "$D" \
+			-o "$E2631_OUT/$t-test" "$E2631_KIT/tests/test-$t.c" || return 1
+		"$E2631_OUT/$t-test" || return 1
+	done
+}
+run "fast-path logic (ACL/ADM/QOS decode, -Werror)" g_aclfast
 g_preflight() {
 	local F="$E2631_OUT/fixture/fixture.bin"
 	command -v busybox >/dev/null 2>&1 || { echo "no busybox: the preflight script is not ash-checked"; return 77; }

@@ -1,0 +1,69 @@
+net: ethernet: zte: add the ACL fast-L3 and ADM diagnostic writers
+
+The vendor IPv6 unicast offload path is the tm.ko ACL fast-L3 session table
+(CRC32 bucket + 520 x 60 B entries, written through 0x0E3005/0x0E3006/0x0E3007
+plus three direct registers), and its port policer is the 32-bucket ADM block
+(0x0E5005/0x0E5006/0x0E5007..0x0E500A, C/E/fill-time per bucket). Both are
+static reconstructions: re/ffe/tm-ko-acl-fastl3.md sections 3 and 16.
+
+These add two optional, default-off modules that only do the plumbing: map the
+tm block, print the bucket/bank mapping, and - when the operator explicitly
+passes enable=1 and hand-checked parameters - program one entry. Nothing is
+attached to the flowtable or to a qdisc, because a wrong entry is silent packet
+loss and the ACL table has no readback at all.
+
+ADM is the one block with a read path (the vendor reads buckets back), so the
+ADM module exposes "read" and its four data words can be verified on hardware
+first.
+
+Signed-off-by: biigdrong <biigdrong@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -36,3 +36,37 @@
+ 	  If unsure, say Y on this board.
+ 
++config ZX_ACLFAST
++	tristate "ZTE ZX279128S ACL fast-L3 diagnostic writer (default off)"
++	depends on ZX279128S_ETH
++	help
++	  Map the tm block and program a single, hand-checked 60-byte ACL
++	  fast-L3 entry through 0x0E3005/0x0E3006/0x0E3007. Diagnostics only:
++	  there is no readback on this silicon, and a wrong entry is silent
++	  packet loss, so nothing is installed automatically and hardware
++	  writes are refused unless the module is loaded with enable=1.
++
++	  If unsure, say N.
++
++config ZX_ADM
++	tristate "ZTE ZX279128S ADM token-bucket writer (default off)"
++	depends on ZX279128S_ETH
++	help
++	  Read and write a single ADM token bucket through 0x0E5005/
++	  0x0E5006/0x0E5007..0x0E500A. 32 buckets, 28-bit values.
++	  Diagnostics only: nothing is attached to a qdisc or a port, and
++	  writes are refused unless the module is loaded with enable=1.
++
++	  If unsure, say N.
++
++config ZX_QOSDUMP
++	tristate "ZTE ZX279128S SCH/QMG read-only baseline dump"
++	depends on ZX279128S_ETH
++	help
++	  Read the scheduler and queue-manager registers and print the decoded
++	  fields under /proc/zx-qosdump. Read-only by construction: the module
++	  contains no register write. Useful to capture the vendor defaults
++	  before anyone starts changing QoS.
++
++	  If unsure, say N.
++
+ endif # NET_VENDOR_ZTE
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -3,3 +3,6 @@
+ zx279128s-eth-y := zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o
+ zx279128s-eth-y += zx279128s-idm.o
+ zx279128s-eth-$(CONFIG_ZX_FFE) += zx279128s-ffe.o
++obj-$(CONFIG_ZX_ACLFAST) += zx279128s-aclfast.o
++obj-$(CONFIG_ZX_ADM) += zx279128s-adm.o
++obj-$(CONFIG_ZX_QOSDUMP) += zx279128s-qosdump.o
