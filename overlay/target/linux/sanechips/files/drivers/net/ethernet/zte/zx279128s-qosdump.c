@@ -103,8 +103,8 @@ static int qos_show(struct seq_file *s, void *v)
 		   ZX_RED_REG_PROB, cfg1, zx_red_prob(cfg1));
 
 	/*
-	 * IPv6 组播表：描述符表里 stride=1，所以按 vendor 的取址方式
-	 * (base + stride*idx) 读 49 个位置；数据口是三字 0x0E2007..9。
+	 * IPv6 组播：数组步长在描述符（stride=1）和代码（hash<<2）之间
+	 * 对不上，所以不做逐槽解码，只把原始窗口打出来。
 	 */
 	seq_printf(s, "MC6\n");
 	seq_printf(s, "  data 0x%05x.. = %08x %08x %08x\n", ZX_MC_REG_DATA0,
@@ -113,13 +113,16 @@ static int qos_show(struct seq_file *s, void *v)
 		   readl(tm_base + ZX_MC_REG_DATA0 + 2));
 	seq_printf(s, "  ctrl(0x%05x) = 0x%08x\n", ZX_MC_REG_CTRL,
 		   readl(tm_base + ZX_MC_REG_CTRL));
-	for (i = 0; i < ZX_MC_SLOTS; i++) {
-		seq_printf(s, "  %02d: w0=%08x w1=%08x vlan=%02x flag=%02x\n", i,
-			   readl(tm_base + ZX_MC_REG_W0 + i),
-			   readl(tm_base + ZX_MC_REG_W1 + i),
-			   readb(tm_base + ZX_MC_REG_VLAN + i),
-			   readb(tm_base + ZX_MC_REG_FLAG + i));
+	seq_printf(s, "  window 0x%05x:\n", ZX_MC_WIN_START);
+	for (i = 0; i < ZX_MC_WIN_WORDS; i++) {
+		if (!(i % 8))
+			seq_printf(s, "    +%03x:", i * 4);
+		seq_printf(s, " %08x", readl(tm_base + ZX_MC_WIN_START + i * 4));
+		if (i % 8 == 7)
+			seq_putc(s, '\n');
 	}
+	if (i % 8)
+		seq_putc(s, '\n');
 
 	return 0;
 }
