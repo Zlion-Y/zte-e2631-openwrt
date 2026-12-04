@@ -1,0 +1,44 @@
+net: ethernet: zte: add the ZX279128S ACL fast-L3 diagnostic writer
+
+The vendor IPv6 unicast offload path is the tm.ko ACL fast-L3 session
+table (CRC32 bucket + 520 x 60 B entries, written through 0x0E3005/
+0x0E3006/0x0E3007 plus three direct registers). The static reconstruction
+lives in re/ffe/tm-ko-acl-fastl3.md.
+
+This adds an optional, default-off module that only does the plumbing:
+it maps the tm block, prints the bucket/bank mapping, and (when the
+operator explicitly passes enable=1 and a hand-checked 60 B entry)
+programs one entry, so the sequence can be validated on real hardware
+before anything is wired to the flowtable.
+
+There is no readback path on this hardware (0x0E3006 has one status bit),
+so the module deliberately never installs flows by itself: a wrong entry
+would only show up as silent packet loss.
+
+Signed-off-by: biigdrong <biigdrong@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -36,3 +36,15 @@
+ 	  If unsure, say Y on this board.
+ 
++config ZX_ACLFAST
++	tristate "ZTE ZX279128S ACL fast-L3 diagnostic writer (default off)"
++	depends on ZX279128S_ETH
++	help
++	  Map the tm block and program a single, hand-checked 60-byte ACL
++	  fast-L3 entry through 0x0E3005/0x0E3006/0x0E3007. Diagnostics only:
++	  there is no readback on this silicon, and a wrong entry is silent
++	  packet loss, so nothing is installed automatically and hardware
++	  writes are refused unless the module is loaded with enable=1.
++
++	  If unsure, say N.
++
+ endif # NET_VENDOR_ZTE
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -3,3 +3,4 @@
+ zx279128s-eth-y := zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o
+ zx279128s-eth-y += zx279128s-idm.o
+ zx279128s-eth-$(CONFIG_ZX_FFE) += zx279128s-ffe.o
++obj-$(CONFIG_ZX_ACLFAST) += zx279128s-aclfast.o
