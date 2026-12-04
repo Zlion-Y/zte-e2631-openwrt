@@ -306,9 +306,44 @@ if (!(flow->0x7c & 1) && drv->[0x24]) drv->[0x24](drv, flow)
 shared 块，`+0x34` 是 128 B 协议槽指针（不是 u64 id），`+0x68` 是 92 B
 proto_state 指针。
 
-**未定**：key 缓冲内部的字节语义。`switch.ko` 把 `key[7]` 当 L3 偏移、
-`key[9]/[0xa]` 当 L4 偏移用；但 `ffe_init_flow_key` 在这里填的初值是层标签
-`0x10+i|1`，两者如何衔接还没对上，需要真机或更细的 parse 回调跟踪。
+**key 缓冲的字节语义已在 §12 闭合**：它们不是层标签，而是快照内的偏移。
+
+## 12. key 缓冲的字节语义
+
+`ffe_init_flow_key(key, mask)`（`0xc041321c`）逐字节写：
+
+```
+key[i] = (0x10 + Σ_{j<i} desc[j]->len) | 1     i = 0..15，len 取描述符 +0x28
+```
+
+低 bit0 = 1 表示「该层未解析/无效」；某层解析成功后，由协议回调把它改写成
+**偶数的真实偏移**。偏移基址是 16，也就是包头部快照从 `key+0x10` 开始。
+
+`ffe_copy_flow_key(dst, src)`（`0xc041306c`）印证了这个编码：
+
+```c
+for (i = 0; i < 16; i++) {
+        if (src[i] & 1) continue;                      /* 该层缺失 */
+        if (!(dst[i] & ~1)) continue;                  /* 目标没给偏移 */
+        dst[i] &= ~1;                                   /* 清标记 */
+        memcpy(dst + dst[i], src + i, desc[i]->len);    /* len = desc[i]+0x28 */
+}
+```
+
+消费侧看 `ipv6_tcp_insert_flow`（`0xc041b748`）：
+
+```
+k  = flow->[0x10];      /* key 缓冲 */
+L3 = k + k[7];          /* 0x10 + 前 7 层的累计长度；正常包就是 16 */
+L4 = k + k[9];          /* TCP；UDP 走 k[0xa]，两者注册在不同的层槽位 */
+```
+
+随后它从 `L3+8 / L3+0x18` 取出 IPv6 源/目的地址、从 L4 取端口，喂进 hash 混合。
+因为基址是 16，`L3+8` / `L3+24` 正好落在 IPv6 的 src/dst 上；`k[9]` 在
+IPv6（40 B）之后，正好是 TCP 头位置。
+
+所以 `switch.ko` 里那几行 `ldrb key[7]` / `key[9]` / `key[0xa]` 不是「层标签」，
+而是**头部快照内的偏移**；bit0 是「本层无效」标记，真正使用时应为偶数。
 
 
 
