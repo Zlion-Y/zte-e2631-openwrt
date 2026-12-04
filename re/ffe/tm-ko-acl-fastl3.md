@@ -190,3 +190,42 @@ npu_hff_register            switch.ko+0x11e94
 开头就是 `memzero(entry, 168)`），vmlinux 侧并不存在第二套寄存器序列。
 `npu_cap_*` 层的作用只是决定「这条流该不该交给驱动」，不碰硬件。
 
+## 9. 168 B 表项：v6 地址落在 +0x04 / +0x14
+
+`switch.ko` 的 `sw_acl_setMtchInfo`（`0x1e24`）填的就是这份 168 B 表项
+（`sw_acl_l3_hardfast_session_add` 里的 `sp+0x30`，随后把它的指针整个传给
+`tm.ko` 的 `zte_api_fast_l3_session_add`，见 `0x2aec`）。
+
+| 表项偏移 | 宽度 | 内容 | 写入处 |
+|---:|---:|---|---|
+| +0x04 | 16 | 源 IPv6 地址（4×u32，原样拷贝，不做字节序转换） | `0x1eb4`..`0x1edc` |
+| +0x14 | 16 | 目的 IPv6 地址（同上） | `0x1ee0`..`0x1f00` |
+| +0x24 | 2 | 源端口 = `rev16(match+0x08)` | `0x1e6c` |
+| +0x26 | 2 | 目的端口 = `rev16(match+0x0a)` | `0x1e58` |
+| +0x28 | 1 | 协议号 = `match+0x10` | `0x1e7c` |
+
+v4/v6 只有一个分支，靠地址族判断：
+
+```c
+/* 0x1e84: ldr r3,[match+0xc]; bics r3,r3,#2; bne v6 */
+if ((match->af & ~2) == 0) {                 /* AF_INET = 2 */
+        *(u32 *)(e + 0x04) = match->src4;
+        *(u32 *)(e + 0x14) = match->dst4;    /* 其余 12 B 保持 0 */
+} else {                                      /* AF_INET6 = 10 */
+        memcpy(e + 0x04, &match->src6, 16);
+        memcpy(e + 0x14, &match->dst6, 16);
+}
+```
+
+编译器把 `memcpy` 展开成 4 组 `ldr`/`str`（`0x1eb4`–`0x1f00`），
+`bics r3, r3, #2` 后接 `bne` 就是 `AF_INET(2)` / `AF_INET6(10)` 的判定。
+
+两个要点：
+
+- 这 32 B 地址正是 `tm.ko` 里 CRC32 的 key 前段（key 40 B 从 `entry+0x04` 起），
+  所以**完整 v6 地址参与选桶**，而 60 B 硬件表项只存部分键 + `0xff` 掩码（见 §6）。
+- 端口在进表项前做过 `rev16`，即表项里是主机序 u16；地址则是网络字节序原样拷贝。
+- 结论：v4 / v6 共用同一条 `sw_acl_l3_hardfast_session_add → tm.ko` 通路，
+  唯一差别是地址拷贝宽度（4 B vs 16 B）。
+
+
