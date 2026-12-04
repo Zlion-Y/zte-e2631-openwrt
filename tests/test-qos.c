@@ -68,11 +68,9 @@ static void test_red_decode(void)
 
 static void test_mc_window(void)
 {
-	/* 组播表 49 槽、stride 1，必须落在 4 MiB 映射内 */
-	CHECK(ZX_MC_SLOTS == 49, "mc slots");
-	CHECK(ZX_MC_REG_W0 + ZX_MC_SLOTS < 0x400000, "mc w0 window");
-	CHECK(ZX_MC_REG_FLAG + ZX_MC_SLOTS < 0x400000, "mc flag window");
-	CHECK(ZX_MC_REG_EXT + 9 < 0x400000, "mc ext window");
+	/* 组播窗口必须落在 4 MiB 映射内，且不与数据口/控制寄存器重叠 */
+	CHECK(ZX_MC_WIN_START + ZX_MC_WIN_WORDS * 4 <= 0x400000, "mc window end");
+	CHECK(ZX_MC_WIN_START > ZX_MC_REG_DATA0 + 8, "mc window vs data port");
 }
 
 int main(void)
