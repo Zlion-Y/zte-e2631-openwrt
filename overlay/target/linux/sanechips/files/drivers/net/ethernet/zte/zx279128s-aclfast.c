@@ -90,8 +90,9 @@ static int acl_write_entry(int idx, const u8 *e)
 
 	writel(zx_acl_cmd_word(ZX_ACL_CMD_OP_WRITE, bank, off),
 	       tm_base + ZX_ACL_REG_CMD);
+	/* 数据口 stride=1（描述符表 maxidx=17/stride=1），每个字 +1 地址 */
 	for (i = ARRAY_SIZE(w) - 1; i >= 0; i--)
-		writel(w[i], tm_base + ZX_ACL_REG_DATA + i * 4);
+		writel(w[i], tm_base + ZX_ACL_REG_DATA + i);
 
 	return acl_wait_idle(tm_base);
 }
