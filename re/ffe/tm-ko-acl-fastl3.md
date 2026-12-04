@@ -488,6 +488,60 @@ tm.ko 里 QoS 不是一块，而是四张寄存器表 + 一套分类入口：
 （端口限速），因为它的窗口和数据口语义与 ACL 表同构，反汇编已经给全；
 SCH/QMG 属于队列调度，改错会直接影响所有流量，风险比 ADM 高得多。
 
+## 17. SCH / QMG 的寄存器语义（只读梳理，不写）
+
+### 17.1 SCH（调度器，`0x0D5000`）
+
+| id | 地址 | 位域 | 槽数 | 语义 |
+|---:|---:|---|---:|---|
+| 0..9 | `0x0D5000` | bit0..9 | 1 | 10 个队列的严格优先级（SP）使能 |
+| 10 | `0x0D5001` | 32 bit | 1 | 全局调度配置字 |
+| 11 | `0x0D5002` | `[7:0]` | 1 | 次级调度参数 |
+| 12 | `0x0D5002` | bit8 | 1 | DWRR 使能 |
+| 13 | `0x0D5005` | `0x8FCFFFFF` | 1 | 间接窗口命令字 |
+| 14 | `0x0D5006` | bit0 | 1 | 间接访问完成位 |
+| 15 | `0x0D5007` | 32 bit | **3**（stride 1） | 数据口 |
+| 16 | `0x0D5009` | `[5:0]` | 1 | 整形填充时间/精度 |
+| 17 | `0x0D500A` | `[17:0]` | 1 | 整形全局参数 |
+| 18 | `0x0D50D0` | 32 bit | **41**（stride 1） | 每队列寄存器 |
+
+间接访问的索引是 **(queue 0..39, 字段 sub 0..7)**，一条表项 3 个字：
+`sch_get_up_queue_wrr_weight` 校验 `queue ≤ 39`、`sub ≤ 7`，然后
+`sch_get_ind_acc_done` 轮询、`op=1` 命令、读 3 字。
+
+配套 API（成对 up/dn）：
+
+- 权重与混合调度：`sch_{set,get}_{up,dn}_queue_wrr_weight`、
+  `sch_{set,get}_{up,dn}_que_sp_dwrr_cfg`、`sch_{set,get}_dwrr_enable`、
+  `sch_{set,get}_secsch_{dwrr,sp_dwrr}_*`（次级调度器）
+- 整形（token bucket）：`*_que_sharp_{enable,bucket_cap,fill_rate}`、
+  `*_tcont_sharp_*`、`*_pq_sharp_*`、`sch_{set,get}_shp_fill_time`
+- 老化：`sch_{set,get}_hw_{up,dn}_age_{enable,mode,time}`、`sw_age_*`、
+  `oam_age_enable`
+- GPON 绑定：`sch_{set,get}_quesch_mount_tcont_que`
+
+### 17.2 QMG（队列管理，`0x0D3000`）
+
+| id | 地址 | 位域 | 语义 |
+|---:|---:|---|---|
+| 0 | `0x0D3000` | `[12:0]` | 上行 RAM 门限 |
+| 1 | `0x0D3000` | `[25:13]` | 下行 RAM 门限 |
+| 2/3 | `0x0D3001` | bit0/bit1 | RAM 深度 / 外部 DDR 使能 |
+| 4 | `0x0D3002` | `[1:0]` | DDR cache 模式 |
+| 5 | `0x0D3003` | `[10:0]` | trap 配置 |
+| 6..11 | `0x0D3011..0x0D3018` | 32 bit | 6 个队列统计计数器 |
+
+`qmg_get_up_ram_thd` 就是 `tmOnuRegRead(0)` 取 `0x0D3000[12:0]`，可直接对照。
+
+### 17.3 结论
+
+- SCH/QMG 的字段含义是清楚的（SP+DWRR 混合、每队列整形、GPON T-CONT 绑定、
+  RAM 门限），但**参数之间存在耦合**：改 SP/权重会改变所有队列的相对时延，
+  改 RAM 门限会改变突发容忍度。
+- 没有任何真机基线（默认值、厂商配置）之前，不建议写。这一节只作为
+  将来做 QoS 时的寄存器字典：先读后写，先把默认值 dump 出来再动。
+
+
 
 
 
