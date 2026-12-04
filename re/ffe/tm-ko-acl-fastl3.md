@@ -204,21 +204,22 @@ npu_hff_register            switch.ko+0x11e94
 | +0x26 | 2 | 目的端口 = `rev16(match+0x0a)` | `0x1e58` |
 | +0x28 | 1 | 协议号 = `match+0x10` | `0x1e7c` |
 
-v4/v6 只有一个分支，靠地址族判断：
+v4/v6 只有一个分支，靠 `match+0x0c` 的布尔标志判断（**不是** AF 常量）：
 
 ```c
 /* 0x1e84: ldr r3,[match+0xc]; bics r3,r3,#2; bne v6 */
-if ((match->af & ~2) == 0) {                 /* AF_INET = 2 */
+if ((match->is_v6 & ~2) == 0) {              /* 0 = IPv4 */
         *(u32 *)(e + 0x04) = match->src4;
         *(u32 *)(e + 0x14) = match->dst4;    /* 其余 12 B 保持 0 */
-} else {                                      /* AF_INET6 = 10 */
+} else {                                      /* 1 = IPv6 */
         memcpy(e + 0x04, &match->src6, 16);
         memcpy(e + 0x14, &match->dst6, 16);
 }
 ```
 
-编译器把 `memcpy` 展开成 4 组 `ldr`/`str`（`0x1eb4`–`0x1f00`），
-`bics r3, r3, #2` 后接 `bne` 就是 `AF_INET(2)` / `AF_INET6(10)` 的判定。
+编译器把 `memcpy` 展开成 4 组 `ldr`/`str`（`0x1eb4`–`0x1f00`）。
+`match+0x0c` 在生产者侧被写成 `1`（v6，`switch.ko 0x13a38`）或 `0`（v4，
+`0x13c44`），所以 `bics r3, r3, #2` 的实质是「非 0 即 v6」。
 
 两个要点：
 
@@ -227,5 +228,43 @@ if ((match->af & ~2) == 0) {                 /* AF_INET = 2 */
 - 端口在进表项前做过 `rev16`，即表项里是主机序 u16；地址则是网络字节序原样拷贝。
 - 结论：v4 / v6 共用同一条 `sw_acl_l3_hardfast_session_add → tm.ko` 通路，
   唯一差别是地址拷贝宽度（4 B vs 16 B）。
+
+## 10. 124 B `match_info` 从哪来
+
+`sw_acl_l3_hardfast_session_add` 的 arg0（也就是 `sw_acl_setMtchInfo` 的
+匹配信息）不是 tm.ko 侧的东西，而是 `switch.ko` 的
+`npu_drv_create_flow.part.3`（`0x138c4`）在栈上 `sp+0x4c` 现场拼出来的
+124 B 描述符（`memzero(sp+0x4c, 124)`），再经 hff 回调表调用下去：
+
+```
+npu_drv_create_flow             switch.ko+0x14334   r4 = FFE 交下来的 npu flow
+  -> npu_drv_create_flow.part.3  switch.ko+0x138c4   desc = sp+0x4c
+       desc+0x00/04/08/0a/0c/10/18/1c/55  <- 由 r4 解包
+       blx [hff_ops]             switch.ko+0x13fbc
+         = hf_set_l3_entry       switch.ko+0x2f64
+           = sw_acl_l3_hardfast_session_add   switch.ko+0x28e0   r0 = desc
+             -> sw_acl_setMtchInfo(desc, entry168)
+             -> zte_api_fast_l3_session_add(entry168, params)     tm.ko
+```
+
+字段来源（`0x139e8` 起）：
+
+| desc 偏移 | 值 | 来源 |
+|---:|---|---|
+| +0x00 | 源地址 | `flow+0x10` 解析上下文 `+[+7]` 得 L3 头，取 L3+8 |
+| +0x04 | 目的地址 | 同上，取 L3+24 |
+| +0x08 / +0x0a | 源/目的端口（网络序） | L4 头，偏移取 `ctx+9`（TCP）或 `ctx+0xa`（UDP） |
+| +0x0c | 1 = IPv6，0 = IPv4 | `flow+0x28` 的 `tst #0x700`：非零走 v6 分支 `0x13a34`，否则 v4 `0x13c40` |
+| +0x10 | 协议号 | L3+6（IPv6 next header） |
+| +0x18 / +0x1c | 设备名字符串 | `flow+0x14` 的字符串表，供 `get_sw_port_from_devname` |
+| +0x55 | 队列号 | skb 选队结果（`0x13fb8`） |
+
+两点值得记：
+
+- 这里的 `flow+0x10` 就是 `npu_cap_nat6_front_create` 用的**同一个解析上下文**
+  （`+7` = L3 偏移，`+9`/`+0xa` = L4 偏移），所以 vmlinux 侧的 cap 分类和
+  switch.ko 侧的建表用的是同一套键，不存在两份解析。
+- `desc+0x0c` 是 0/1 布尔而非 `AF_*` 常量，见 §9。
+
 
 
