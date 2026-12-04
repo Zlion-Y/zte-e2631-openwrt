@@ -20,7 +20,7 @@ Signed-off-by: biigdrong <biigdrong@users.noreply.github.com>
 
 --- a/drivers/net/ethernet/zte/Kconfig
 +++ b/drivers/net/ethernet/zte/Kconfig
-@@ -36,3 +36,26 @@
+@@ -36,3 +36,37 @@
  	  If unsure, say Y on this board.
  
 +config ZX_ACLFAST
@@ -46,12 +46,24 @@ Signed-off-by: biigdrong <biigdrong@users.noreply.github.com>
 +
 +	  If unsure, say N.
 +
++config ZX_QOSDUMP
++	tristate "ZTE ZX279128S SCH/QMG read-only baseline dump"
++	depends on ZX279128S_ETH
++	help
++	  Read the scheduler and queue-manager registers and print the decoded
++	  fields under /proc/zx-qosdump. Read-only by construction: the module
++	  contains no register write. Useful to capture the vendor defaults
++	  before anyone starts changing QoS.
++
++	  If unsure, say N.
++
  endif # NET_VENDOR_ZTE
 --- a/drivers/net/ethernet/zte/Makefile
 +++ b/drivers/net/ethernet/zte/Makefile
-@@ -3,3 +3,5 @@
+@@ -3,3 +3,6 @@
  zx279128s-eth-y := zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o
  zx279128s-eth-y += zx279128s-idm.o
  zx279128s-eth-$(CONFIG_ZX_FFE) += zx279128s-ffe.o
 +obj-$(CONFIG_ZX_ACLFAST) += zx279128s-aclfast.o
 +obj-$(CONFIG_ZX_ADM) += zx279128s-adm.o
++obj-$(CONFIG_ZX_QOSDUMP) += zx279128s-qosdump.o
