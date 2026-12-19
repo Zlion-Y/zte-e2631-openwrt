@@ -1,0 +1,22 @@
+From: E2631 OpenWrt contributors
+Subject: [PATCH] mtd: spinand: skyhigh: force update_cache_variants to use reset
+
+Test patch for the ZTE E2631: use Program Load (0x32/0x02, reset=true)
+instead of Program Load Random Data (0x34/0x02, reset=false) when the
+driver loads a page into the cache for programming. On the S35ML01G301
+this is meant to reset the cache before the page data is loaded, like
+the Foresee fix in openwrt#17963 (036-mtd-spinand-fix-support-for-FORESEE).
+
+--- a/drivers/mtd/nand/spi/skyhigh.c
++++ b/drivers/mtd/nand/spi/skyhigh.c
+@@ -29,8 +29,8 @@
+ 		SPINAND_PROG_LOAD_1S_1S_1S_OP(true, 0, NULL, 0));
+ 
+ static SPINAND_OP_VARIANTS(update_cache_variants,
+-		SPINAND_PROG_LOAD_1S_1S_4S_OP(false, 0, NULL, 0),
+-		SPINAND_PROG_LOAD_1S_1S_1S_OP(false, 0, NULL, 0));
++		SPINAND_PROG_LOAD_1S_1S_4S_OP(true, 0, NULL, 0),
++		SPINAND_PROG_LOAD_1S_1S_1S_OP(true, 0, NULL, 0));
+ 
+ static int skyhigh_spinand_ooblayout_ecc(struct mtd_info *mtd, int section,
+ 					 struct mtd_oob_region *region)
