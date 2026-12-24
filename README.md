@@ -35,6 +35,8 @@
 
 [版本说明](docs/relnotes-v1.9.1.md) · [坏块检测与恢复](docs/nand-marker-recovery.md)
 
+**开发版 NAND 修复（尚待 E2631 实机验证）**　针对 [#20](https://github.com/Zlion-Y/zte-e2631-openwrt/issues/20) 加入 SkyHigh 写入修复和首启逐块擦写验证。已有损坏卷先备份，再按[离线重建流程](docs/nand-marker-recovery.md#已有损坏卷的离线重建)处理。v1.9.1 发布包不含这些改动。
+
 若启用条件满足，第二次启动仍无法读写挂载 `/overlay`，请按固件 BUG 报告。固件保留现有坏块标记，确认误标后再按块处理。
 
 ## 构建

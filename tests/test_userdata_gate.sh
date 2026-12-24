@@ -62,13 +62,37 @@ run_initializer() (
 	printf '%s\n' 49283072 > "$fixture/sys/class/mtd/mtd10/size"
 	printf '%s\n' '/dev/root /rom squashfs ro 0 0' > "$fixture/mounts"
 	touch "$fixture/dev/mtd10"
+	case "$mode" in
+		wrong-offset) echo 0 > "$fixture/sys/class/mtd/mtd10/offset" ;;
+		busy) mkdir "$fixture/sys/class/ubi/ubi0"; echo 10 > "$fixture/sys/class/ubi/ubi0/mtd_num" ;;
+		mounted) echo "$fixture/dev/mtdblock10 /mnt jffs2 rw 0 0" >> "$fixture/mounts" ;;
+	esac
 	{
 		cat <<'EOF'
 id() { echo 0; }
 mock_fwslot() {
-	case "$mode" in blank|unknown) echo "$mode" ;; *) echo ubi ;; esac
+	case "$mode" in
+		blank|qualify-error|format-error) echo blank ;;
+		unknown|no-good-blocks) echo "$mode" ;;
+		interrupted) echo other ;;
+		apply*) return 1 ;;
+		*) echo ubi ;;
+	esac
 }
-ubiformat() { echo format >> "$fixture/calls"; }
+mock_audit() {
+	if [ "$1" = --repair ]; then
+		echo "repair-$2" >> "$fixture/calls"
+		case "$mode:$2" in
+			apply-mismatch:*) return 2 ;;
+			apply-reclaim:0x04040000) return 3 ;;
+		esac
+		return 0
+	fi
+	[ "$1" = --qualify ] || exit 8
+	echo "test-$2" >> "$fixture/calls"
+	[ "$mode" != qualify-error ]
+}
+ubiformat() { echo format >> "$fixture/calls"; [ "$mode" != format-error ]; }
 ubiattach() {
 	echo attach >> "$fixture/calls"
 	mkdir -p "$fixture/sys/class/ubi/ubi0"
@@ -95,86 +119,103 @@ EOF
 			-e "s|/proc/mounts|$fixture/mounts|g" \
 			-e "s|/dev/mtd|$fixture/dev/mtd|g" \
 			-e 's/e2631-fwslot/mock_fwslot/g' \
+			-e 's/e2631-nand-audit/mock_audit/g' \
+			-e "s|/tmp/e2631-userdata-init.lock|$fixture/lock|g" \
 			-e "s|/tmp/e2631-udfmt|$fixture/mount|g" "$INIT"
 	} > "$fixture/init"
 	export fixture mode
-	sh "$fixture/init" --auto > "$fixture/log" 2>&1
+	case "$mode" in
+		apply*) arg=--apply ;;
+		*) arg=--auto ;;
+	esac
+	answer=ERASE_USERDATA_PARTITION
+	[ "$mode" != apply-denied ] || answer=no
+	export E2631_CONFIRM=ERASE_USERDATA_PARTITION
+	[ "$mode" != apply-env ] || unset E2631_CONFIRM
+	set -- "$arg"
+	case "$mode" in
+		apply-reclaim|apply-mismatch|auto-reclaim)
+			touch "$fixture/0x04040000.raw" "$fixture/0x04060000.raw"
+			set -- "$arg" --reclaim "$fixture/0x04040000.raw" "$fixture/0x04060000.raw" ;;
+	esac
+	printf '%s\n' "$answer" | sh "$fixture/init" "$@" > "$fixture/log" 2>&1
 	status=$?
+	[ ! -d "$fixture/lock" ] || exit 1
 	calls=""
 	[ ! -f "$fixture/calls" ] || calls=$(tr '\n' ' ' < "$fixture/calls")
 	case "$mode" in
-		blank) [ "$status" = 0 ] && [ "$calls" = 'format attach create mount ' ] ;;
+		blank) [ "$status" = 0 ] && [ "$calls" = 'test-blank format attach create mount ' ] ;;
+		apply) [ "$status" = 0 ] && [ "$calls" = 'test-ERASE_USERDATA_PARTITION format attach create mount ' ] ;;
+		apply-reclaim) [ "$status" = 0 ] && [ "$calls" = 'repair-0x04040000 repair-0x04060000 test-ERASE_USERDATA_PARTITION format attach create mount ' ] ;;
+		apply-mismatch) [ "$status" = 1 ] && [ "$calls" = 'repair-0x04040000 ' ] ;;
+		qualify-error) [ "$status" = 1 ] && [ "$calls" = 'test-blank ' ] ;;
+		format-error) [ "$status" = 1 ] && [ "$calls" = 'test-blank format ' ] ;;
 		empty) [ "$status" = 0 ] && [ "$calls" = 'attach create mount ' ] ;;
 		verified) [ "$status" = 0 ] && [ "$calls" = 'attach ' ] ;;
 		foreign|unformatted) [ "$status" = 1 ] && [ "$calls" = 'attach detach ' ] ;;
 		mount-error) [ "$status" = 1 ] && [ "$calls" = 'attach create mount detach ' ] ;;
-		unknown) [ "$status" = 1 ] && [ -z "$calls" ] ;;
+		*) [ "$status" = 1 ] && [ -z "$calls" ] ;;
 	esac || { cat "$fixture/log"; printf 'status=%s, calls=%s\n' "$status" "$calls"; exit 1; }
 )
 
-for layout in blank empty verified foreign unformatted mount-error unknown; do
+for layout in blank empty verified foreign unformatted mount-error unknown interrupted \
+	apply apply-denied apply-env apply-reclaim apply-mismatch auto-reclaim \
+	qualify-error format-error wrong-offset busy mounted no-good-blocks; do
 	run_initializer "$layout" && ok "initializer: $layout" || bad "initializer: $layout"
 done
 
-# ---- layer 2: functional branches ----------------------------------------
-T=$(mktemp -d)
-mkdir -p "$T/bin" "$T/proc" "$T/sys" "$T/overlay/etc/config" "$T/overlay/upper"
-echo '{}' > "$T/overlay/etc/config/system"          # something to migrate
-
-cat > "$T/bin/uci" <<'EOF'
-#!/bin/bash
-# mock uci: fstab.e2631_extroot.enabled / e2631.storage.autoadopt in files
-case "$1 $2" in
-  "-q get") cat "$T/uci.$3" 2>/dev/null ;;
-  "set") echo "$3" > "$T/uci.$2" ;;
-  commit) : ;;
-esac
-EOF
-chmod +x "$T/bin/uci"
-echo '1' > "$T/uci.fstab.e2631_extroot.enabled"
-
-cat > "$T/bin/tar" <<'EOF'
-#!/bin/bash
-# mock tar: record that a migration was requested, count invocations
-echo run >> "$T/tar.calls"
-exit 0
-EOF
-chmod +x "$T/bin/tar"
-
-cat > "$T/bin/dd" <<'EOF'
-#!/bin/bash
-# mock dd: the UBIFS magic readback (bs=4 count=1 from the volume)
-printf '\x31\x18\x10\x06'
-EOF
-chmod +x "$T/bin/dd"
-
-run_gate() {  # run_gate <formatted:0|1> <autoadopt:0|1> <active:0|1>
-	local formatted=$1 adopt=$2 act=$3
-	# sysfs mocks
-	rm -rf "$T/sys"; mkdir -p "$T/sys/class/mtd/mtd10" "$T/sys/class/ubi/ubi0" "$T/sys/class/ubi/ubi0_0"
-	echo userdata > "$T/sys/class/mtd/mtd10/name"
-	echo 10 > "$T/sys/class/ubi/ubi0/mtd_num"
-	echo userdata > "$T/sys/class/ubi/ubi0_0/name"
-	[ "$formatted" = 1 ] || rm -rf "$T/sys/class/ubi/ubi0_0" "$T/sys/class/ubi/ubi0"
-	# /proc/mounts and /proc/kmsg mocks
-	if [ "$act" = 1 ]; then
-		echo "/dev/ubi0_0 /overlay ubifs rw 0 0" > "$T/proc/mounts"
-	else
-		echo "/dev/root /rom squashfs 0 0" > "$T/proc/mounts"
-	fi
-	touch "$T/proc/kmsg"
-	# the gate's calls, PATH-isolated
-	PATH="$T/bin:/usr/bin:/bin" \
-	echo x > "$T/bin/md5sum"; chmod +x "$T/bin/md5sum"
-	# run with the gate's own interpreter but the mock environment
-	( cd "$T" && PATH="$T/bin:/usr/bin:/bin" \
-	  sh "$GATE" > "$T/out.log" 2>&1 )
-}
-# NOTE: the functional layer stops here on hosts without a bash that can
-# chroot-less mock /proc/kmsg (the gate writes there); the branches above are
-# still covered by layer 1 and by the on-box acceptance (device-verify).
-echo "layer-2 mocks prepared in $T (functional run needs /proc/kmsg writable - covered on-device)"
-rm -rf "$T"
+# ---- layer 2: run start() with isolated mounts, paths and UCI ------------
+run_gate() (
+	local mode=$1 fixture rc
+	fixture=$(mktemp -d)
+	trap 'rm -rf "$fixture"' EXIT
+	mkdir -p "$fixture/overlay/upper"
+	echo config > "$fixture/overlay/upper/settings"
+	echo "/dev/mtdblock8 /overlay jffs2 rw,relatime 0 0" > "$fixture/mounts"
+	case "$mode" in
+		active|readonly)
+			opts=rw
+			[ "$mode" != readonly ] || opts=ro
+			echo "/dev/ubi0_0 /overlay ubifs $opts,relatime 0 0" > "$fixture/mounts" ;;
+	esac
+	sed -e "s|/proc/mounts|$fixture/mounts|g" -e "s|/dev/kmsg|$fixture/kmsg|g" \
+	    -e "s|/tmp/e2631-adopt|$fixture/mount|g" \
+	    -e "s|/overlay/upper|$fixture/overlay/upper|g" \
+	    -e "s|-C /overlay |-C $fixture/overlay |g" \
+	    -e 's|/sbin/e2631-userdata-init|mock_init|g' "$GATE" > "$fixture/gate"
+	. "$fixture/gate"
+	vol_device() { echo /dev/ubi0_0; }
+	ubifs_formatted() { [ "$mode" != fallback ]; }
+	mock_init() { touch "$fixture/unexpected"; return 1; }
+	uci() {
+		case "$1" in
+			-q) [ "$mode" = fallback ] && echo 1 || echo 0 ;;
+			set|commit) echo "$*" >> "$fixture/uci" ;;
+		esac
+	}
+	mount() { echo "$*" >> "$fixture/calls"; }
+	umount() { :; }
+	tar() {
+		if [ "$mode" = corrupt ] && [ "$3" = -cf ] && [ "$2" != "$fixture/overlay" ]; then
+			return 1
+		fi
+		command tar "$@"
+	}
+	start 2>"$fixture/err"
+	rc=$?
+	[ ! -f "$fixture/unexpected" ] || exit 1
+	case "$mode" in
+		active) [ "$rc" = 0 ] && [ ! -f "$fixture/calls" ] ;;
+		readonly|fallback) [ "$rc" = 1 ] && [ ! -f "$fixture/calls" ] ;;
+		corrupt) [ "$rc" = 1 ] && grep -q 'ro,chk_data_crc' "$fixture/calls" && [ ! -f "$fixture/uci" ] ;;
+		migrate) [ "$rc" = 0 ] && grep -q 'ro,chk_data_crc' "$fixture/calls" &&
+			grep -q 'enabled=1' "$fixture/uci" &&
+			grep -q 'commit fstab' "$fixture/uci" ;;
+	esac
+)
+for gate_case in active readonly fallback corrupt migrate; do
+	run_gate "$gate_case" && ok "activation: $gate_case" || bad "activation: $gate_case"
+done
 
 PREINIT="$(dirname "$GATE")/../../lib/preinit/79_e2631_userdata"
 run_preinit() (

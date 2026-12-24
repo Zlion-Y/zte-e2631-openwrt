@@ -5,7 +5,7 @@ Keep the bad-block reader so NAND, UBI and JFFS2 can avoid existing
 bad blocks. On the E2631, reject block retirement outside userdata.
 Within userdata, retire newly failing blocks only in the in-memory
 NAND bad-block cache so ubiformat and UBI can proceed with other blocks.
-The original bootloader will still see only factory or pre-existing markers.
+Separate offline qualification can persist confirmed failures (patch 040).
 
 --- a/drivers/mtd/nand/spi/core.c
 +++ b/drivers/mtd/nand/spi/core.c
