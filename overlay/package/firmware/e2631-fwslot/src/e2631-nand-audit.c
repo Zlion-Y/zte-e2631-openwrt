@@ -14,9 +14,10 @@
 
 enum { BLOCK = 0x20000, PAGE = 2048, MAX_OOB = 128 };
 struct repair_request {
-	uint32_t offset, raw_crc;
+	uint32_t offset, value; /* backup CRC or qualification mode */
 };
 #define E2631_RECOVER_BAD_BLOCK _IOW('M', 0xf0, struct repair_request)
+#define E2631_TEST_BLOCK _IOW('M', 0xf1, struct repair_request)
 
 static const struct region {
 	const char *name;
@@ -102,21 +103,41 @@ static int raw_oob(const struct flash *flash, uint32_t offset, unsigned char *oo
 	return 0;
 }
 
+/* MTDFILEMODE can succeed even when the first RAW access is rejected.
+ * SkyHigh G3 exposes the spare area only with on-die ECC enabled. */
+static int select_read_mode(struct flash *flash, uint32_t offset)
+{
+	unsigned char oob[MAX_OOB];
+
+	if (ioctl(flash->fd, MTDFILEMODE, MTD_FILE_MODE_RAW) < 0)
+		return -1;
+	if (!raw_oob(flash, offset, oob))
+		return 0;
+	if (errno != EOPNOTSUPP ||
+	    ioctl(flash->fd, MTDFILEMODE, MTD_FILE_MODE_NORMAL) < 0 ||
+	    raw_oob(flash, offset, oob))
+		return -1;
+	fputs("RAW unavailable, using ECC-enabled data and visible OOB.\n", stderr);
+	return 0;
+}
+
 static int scan(struct flash *flash, const struct region *region, uint32_t base)
 {
 	unsigned int marked = 0, raw_candidates = 0, query_errors = 0, raw_errors = 0;
-	const bool raw = ioctl(flash->fd, MTDFILEMODE, MTD_FILE_MODE_RAW) == 0;
+	const bool raw = select_read_mode(flash, base) == 0;
 
 	if (!raw)
 		fprintf(stderr, "%s: raw OOB unavailable: %s\n", region->name, strerror(errno));
 	for (uint32_t pos = 0; pos < region->size; pos += BLOCK) {
 		int64_t offset = base + pos;
 		int bad = ioctl(flash->fd, MEMGETBADBLOCK, &offset);
-		unsigned char oob[2][MAX_OOB];
+		unsigned char oob[3][MAX_OOB];
 		bool raw_ok = raw && raw_oob(flash, offset, oob[0]) == 0 &&
-			      raw_oob(flash, offset + PAGE, oob[1]) == 0;
+			      raw_oob(flash, offset + PAGE, oob[1]) == 0 &&
+			      raw_oob(flash, offset + BLOCK - PAGE, oob[2]) == 0;
 		bool candidate = raw_ok && (oob[0][0] != 0xff || oob[0][1] != 0xff ||
-					    oob[1][0] != 0xff || oob[1][1] != 0xff);
+					    oob[1][0] != 0xff || oob[1][1] != 0xff ||
+					    oob[2][0] != 0xff);
 
 		marked += bad > 0;
 		query_errors += bad < 0;
@@ -126,8 +147,8 @@ static int scan(struct flash *flash, const struct region *region, uint32_t base)
 			printf("%s 0x%08x kernel=%s", region->name, region->start + pos,
 			       bad < 0 ? "error" : bad ? "marked" : "unmarked");
 			if (raw_ok)
-				printf(" oob_first=%02x%02x oob_second=%02x%02x\n",
-				       oob[0][0], oob[0][1], oob[1][0], oob[1][1]);
+				printf(" oob_first=%02x%02x oob_second=%02x%02x oob_last=%02x\n",
+				       oob[0][0], oob[0][1], oob[1][0], oob[1][1], oob[2][0]);
 			else
 				puts(" oob=unavailable");
 		}
@@ -166,8 +187,8 @@ static int repair_block(struct flash *flash, uint32_t offset, const char *path)
 		perror(path);
 		return result;
 	}
-	if (ioctl(flash->fd, MTDFILEMODE, MTD_FILE_MODE_RAW) < 0) {
-		perror("MTDFILEMODE raw");
+	if (select_read_mode(flash, offset)) {
+		perror("read mode");
 		goto out;
 	}
 	for (uint32_t pos = 0; pos < BLOCK; pos += PAGE) {
@@ -176,14 +197,17 @@ static int repair_block(struct flash *flash, uint32_t offset, const char *path)
 			fputs("The raw backup is incomplete or differs from this block.\n", stderr);
 			goto out;
 		}
-		request.raw_crc = crc32_step(request.raw_crc, live, stride);
+		request.value = crc32_step(request.value, live, stride);
 	}
 	if (fgetc(backup) != EOF || ferror(backup)) {
 		fputs("Expected a backup of exactly one erase block.\n", stderr);
 		goto out;
 	}
 	if (ioctl(flash->fd, E2631_RECOVER_BAD_BLOCK, &request) < 0) {
-		if (errno == EBUSY)
+		if (errno == ENOTRECOVERABLE) {
+			fputs("Test failed, bad-block marker restored and verified.\n", stderr);
+			result = 3;
+		} else if (errno == EBUSY)
 			fputs("Userdata is in use. Detach UBI before recovery.\n", stderr);
 		else if (errno == EPERM)
 			fputs("Block is not eligible: check the marker, backup, and userdata layout.\n", stderr);
@@ -191,7 +215,7 @@ static int repair_block(struct flash *flash, uint32_t offset, const char *path)
 			perror("userdata recovery");
 		goto out;
 	}
-	puts("Block erased and raw data/OOB verified. Reboot and run --scan again.");
+	puts("Block passed both patterns and final erase verification. Run --scan again.");
 	result = 0;
 out:
 	fclose(backup);
@@ -206,8 +230,8 @@ static int backup_block(struct flash *flash, uint32_t offset)
 		fputs("Redirect stdout to a backup file before running --backup.\n", stderr);
 		return 2;
 	}
-	if (ioctl(flash->fd, MTDFILEMODE, MTD_FILE_MODE_RAW) < 0) {
-		perror("MTDFILEMODE raw");
+	if (select_read_mode(flash, offset)) {
+		perror("read mode");
 		return 2;
 	}
 	for (uint32_t pos = 0; pos < BLOCK; pos += PAGE) {
@@ -220,6 +244,64 @@ static int backup_block(struct flash *flash, uint32_t offset)
 	return fflush(stdout) ? 2 : 0;
 }
 
+static int qualify(struct flash *flash, const struct region *region, bool erase)
+{
+	/* Round up 20 expected bad blocks per 1024 for 376 PEBs. This
+	 * ceiling applies only to NEW failures, never to existing markers. */
+	uint32_t suspect[8];
+	unsigned good = 0, skipped = 0, count = 0;
+
+	for (uint32_t pos = 0; pos < region->size; pos += BLOCK) {
+		struct repair_request req = { pos, erase };
+		if (!(pos % (32 * BLOCK)))
+			fprintf(stderr, "userdata: testing block %u/%u\n",
+				pos / BLOCK + 1, region->size / BLOCK);
+		int rc = ioctl(flash->fd, E2631_TEST_BLOCK, &req);
+		if (rc < 0 || rc > 2) {
+			fprintf(stderr, "userdata: test at 0x%08x failed: %s\n",
+				region->start + pos, rc < 0 ? strerror(errno) : "invalid reply");
+			return 2;
+		}
+		if (!rc) {
+			good++;
+			continue;
+		}
+		if (rc == 2) {
+			fprintf(stderr, "userdata: suspect at 0x%08x\n", region->start + pos);
+			if (count == sizeof(suspect) / sizeof(suspect[0])) {
+				fputs("userdata: widespread failures, no new markers written\n", stderr);
+				return 2;
+			}
+			suspect[count++] = pos;
+			continue;
+		}
+		int64_t offset = pos;
+		if (ioctl(flash->fd, MEMGETBADBLOCK, &offset) != 1) {
+			fputs("userdata: bad block not excluded from MTD, aborting\n", stderr);
+			return 2;
+		}
+		skipped++;
+	}
+	if (!good) {
+		fputs("userdata: no verified usable blocks\n", stderr);
+		return 2;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		struct repair_request req = { suspect[i], 2 };
+		int64_t offset = suspect[i];
+		if (ioctl(flash->fd, E2631_TEST_BLOCK, &req) != 3 ||
+		    ioctl(flash->fd, MEMGETBADBLOCK, &offset) != 1) {
+			fprintf(stderr, "userdata: cannot confirm retirement at 0x%08x\n",
+				region->start + suspect[i]);
+			return 2;
+		}
+		fprintf(stderr, "userdata: retired 0x%08x after repeated failure\n",
+			region->start + suspect[i]);
+	}
+	printf("userdata: tested good=%u existing_bad=%u retired=%u\n", good, skipped, count);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const struct region *userdata = &regions[2];
@@ -228,6 +310,19 @@ int main(int argc, char **argv)
 	const bool repair = argc == 4 && !strcmp(argv[1], "--repair");
 	int result = 0;
 
+	if (argc == 3 && !strcmp(argv[1], "--qualify")) {
+		bool erase = !strcmp(argv[2], "ERASE_USERDATA_PARTITION");
+		const char *confirm = getenv("E2631_CONFIRM");
+		if (erase && (!confirm || strcmp(confirm, argv[2])))
+			return 2;
+		if ((!erase && strcmp(argv[2], "blank")) ||
+		    open_flash(&partition, userdata->name, userdata->size,
+			       userdata->start, false, true) < 0)
+			return 2;
+		result = qualify(&partition, userdata, erase);
+		close(partition.fd);
+		return result;
+	}
 	if ((argc == 3 && !strcmp(argv[1], "--backup")) || repair) {
 		char *end;
 		unsigned long value = strtoul(argv[2], &end, 16);
@@ -256,9 +351,10 @@ int main(int argc, char **argv)
 			result = 2;
 			continue;
 		}
-		if ((!address && scan(flash, region, base)) ||
-		    (address && !repair && backup_block(flash, base + address - region->start)) ||
-		    (repair && repair_block(flash, address - region->start, argv[3])))
+		if (repair)
+			result = repair_block(flash, address - region->start, argv[3]);
+		else if ((!address && scan(flash, region, base)) ||
+			 (address && backup_block(flash, base + address - region->start)))
 			result = 2;
 		if (!stock)
 			close(flash->fd);

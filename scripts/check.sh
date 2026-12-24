@@ -103,6 +103,16 @@ g_apply() {
 	bash "$E2631_KIT/wsl/apply-gate.sh"
 }
 
+g_userdata() (
+	bash "$E2631_KIT/tests/test_userdata_gate.sh" || return 1
+	command -v gcc >/dev/null 2>&1 || { echo "install gcc to test NAND qualification"; return 77; }
+	bin=$(mktemp) || return 1
+	trap 'rm -f "$bin"' EXIT
+	gcc -std=gnu11 -Wall -Wextra -Werror -O2 -o "$bin" \
+		"$E2631_KIT/tests/test-nand-qualification.c" && "$bin"
+)
+
+run "userdata and NAND qualification" g_userdata
 run "upgrade failure paths (python)" g_upgrade
 run "apply.sh fail-fast + structural assertions" g_apply
 run "shell syntax (bash -n)" g_shell

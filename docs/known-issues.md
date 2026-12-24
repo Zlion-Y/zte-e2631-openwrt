@@ -445,9 +445,12 @@ individual checks before reuse.
 The current development build enables first-boot initialization of blank
 `userdata` again. It attaches recognized UBI data without reformatting it
 and leaves unrecognized data alone. OpenWrt keeps existing NAND markers.
-The SPI-NAND driver rejects new bad-block marks outside `userdata` and
-keeps retirements within `userdata` only in the RAM bad-block cache. Each
-reboot starts again from the on-flash markers. The updater skips marked
+Normal UBI retirement in `userdata` remains volatile. The offline initializer
+can persist a confirmed failure after a second full-block test, and rejects
+operations outside `userdata`. Development patches 041 and 042 address
+S35ML01G301 cache loads, G3 marker positions, and userdata program readback.
+See [issue #20 and the recovery procedure](nand-marker-recovery.md).
+These changes still require E2631 hardware validation. The updater skips marked
 padding or tail blocks while preserving the checked payload and fixed
 version-header offsets. A marked required block stops it before erasure.
 

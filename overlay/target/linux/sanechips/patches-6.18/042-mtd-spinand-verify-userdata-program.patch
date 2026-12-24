@@ -1,0 +1,61 @@
+From: E2631 OpenWrt contributors
+Subject: [PATCH] mtd: spinand: read back E2631 userdata writes before reporting success
+
+A successful PROGRAM EXECUTE status does not detect stale cache data.
+Read the array again with ECC and return -EIO to UBI on a mismatch.
+
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -946,8 +946,20 @@
+ 	struct nand_device *nand = mtd_to_nanddev(mtd);
+ 	struct nand_io_iter iter;
+ 	bool disable_ecc = false;
++	u32 range[2];
++	u8 *verify = NULL;
+ 	int ret = 0;
+ 
++	/* UBI relies on an I/O error to relocate a silently short program. */
++	if (ops->len && ops->mode != MTD_OPS_RAW &&
++	    !of_property_read_u32_array(mtd_get_of_node(mtd),
++					"zte,volatile-bad-block-range", range, 2) &&
++	    to >= range[0] && to - range[0] < range[1]) {
++		verify = kmalloc(mtd->writesize, GFP_NOFS);
++		if (!verify)
++			return -ENOMEM;
++	}
++
+ 	if (ops->mode == MTD_OPS_RAW || !mtd->ooblayout)
+ 		disable_ecc = true;
+ 
+@@ -965,11 +977,31 @@
+ 		if (ret)
+ 			break;
+ 
++		if (verify && iter.req.datalen) {
++			struct nand_page_io_req read = {
++				.pos = iter.req.pos,
++				.dataoffs = iter.req.dataoffs,
++				.datalen = iter.req.datalen,
++				.databuf.in = verify,
++				.mode = MTD_OPS_PLACE_OOB,
++			};
++
++			ret = spinand_read_page(spinand, &read);
++			if (ret < 0 || memcmp(verify, iter.req.databuf.out, read.datalen)) {
++				pr_err_ratelimited("userdata write verify failed at 0x%llx (read %d)\n",
++						   nanddev_pos_to_offs(nand, &read.pos), ret);
++				if (ret >= 0 || ret == -EBADMSG)
++					ret = -EIO;
++				break;
++			}
++			ret = 0;
++		}
+ 		ops->retlen += iter.req.datalen;
+ 		ops->oobretlen += iter.req.ooblen;
+ 	}
+ 
+ 	mutex_unlock(&spinand->lock);
++	kfree(verify);
+ 
+ 	return ret;
+ }

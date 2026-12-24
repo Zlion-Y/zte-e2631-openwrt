@@ -4,6 +4,7 @@
 #   e2631-userdata-init --plan    check the partition geometry
 #   e2631-userdata-init --auto    provision blank space or an empty UBI device
 #   E2631_CONFIRM=ERASE_USERDATA_PARTITION e2631-userdata-init --apply
+#   Optional after --apply: --reclaim /tmp/0x04040000.raw [more backups...]
 #
 # Automatic setup formats blank space. Explicit erase requires per-run
 # confirmation. The activation gate migrates settings and enables extroot.
@@ -22,8 +23,22 @@ die_noformat() { echo "$FATAL $* (nothing was written)"; exit 1; }
 MODE=${1:-}
 case "$MODE" in
 	--plan|--auto|--apply) ;;
-	*) die "usage: $0 --plan | --auto | --apply (needs E2631_CONFIRM=ERASE_USERDATA_PARTITION)" ;;
+	*) die "usage: $0 --plan | --auto | --apply [--reclaim 0xADDRESS.raw ...] (needs E2631_CONFIRM=ERASE_USERDATA_PARTITION)" ;;
 esac
+shift
+if [ "$#" -gt 0 ]; then
+	[ "$MODE" = --apply ] && [ "$1" = --reclaim ] && [ "$#" -gt 1 ] ||
+		die_noformat "only --apply accepts --reclaim followed by selected block backups"
+	shift
+	for backup do
+		case "${backup##*/}" in
+			0x????????.raw) [ -f "$backup" ] && [ -r "$backup" ] ||
+				die_noformat "missing backup $backup" ;;
+			*) die_noformat "name each selected backup 0xADDRESS.raw" ;;
+		esac
+		echo "Selected for marker removal and full test: $backup"
+	done
+fi
 
 if [ "$(id -u)" != 0 ]; then die "must run as root"; fi
 if [ "$MODE" = --auto ] && ! grep -qs ' /rom squashfs ' /proc/mounts; then
@@ -47,37 +62,53 @@ size=$(cat "$base/size") || die_noformat "cannot read $base/size"
 [ "$size" -eq $((0x2f00000)) ] || die_noformat "mtd$idx size is $size, expected 47 MiB"
 
 # 3. not mounted, and no UBI currently attached to it
-grep -qs "^/dev/mtd$idx " /proc/mounts && die_noformat "mtd$idx is mounted"
+grep -Eqs "^/dev/mtd(block)?$idx " /proc/mounts && die_noformat "mtd$idx is mounted"
 for u in /sys/class/ubi/ubi[0-9]*; do
 	[ -r "$u/mtd_num" ] || continue
 	if [ "$(cat "$u/mtd_num")" = "$idx" ]; then
-		die_noformat "UBI $(basename "$u") is already attached to mtd$idx - detach it first (ubidetach -d 0)"
+		die_noformat "UBI $(basename "$u") is already attached to mtd$idx - detach it first"
 	fi
 done
+[ ! -d /sys/class/ubi/ubi0 ] || die_noformat "UBI0 already in use"
 
 # 4. the block device exists
 [ -e "/dev/mtd$idx" ] || die_noformat "no /dev/mtd$idx node"
 
 # 5. Only the explicit erase mode may format existing data.
 [ "$MODE" != "--plan" ] || { echo "PLAN: verified mtd$idx is the 47 MiB userdata partition"; exit 0; }
-state=$(e2631-fwslot userdata-state) || die_noformat "cannot inspect mtd$idx"
+# Serialise provisioning, including the interval before UBI attaches.
+lock=/tmp/e2631-userdata-init.lock
+mkdir "$lock" 2>/dev/null || die_noformat "another initialization may be running"
+trap 'rmdir "$lock"' EXIT
 format=1
-case "$MODE:$state" in
-	--auto:blank) ;;
-	--auto:ubi) format=0 ;;
-	--auto:*) die_noformat "cannot automatically initialize userdata ($state)" ;;
-	--apply:no-good-blocks) die_noformat "userdata has no usable erase blocks" ;;
-	--apply:*)
-		[ "${E2631_CONFIRM:-}" = ERASE_USERDATA_PARTITION ] ||
-			die_noformat "set E2631_CONFIRM=ERASE_USERDATA_PARTITION to erase and format mtd$idx"
-		if [ "$state" != blank ]; then
-			printf 'type ERASE_USERDATA_PARTITION to proceed: '
-			read -r answer
-			[ "$answer" = ERASE_USERDATA_PARTITION ] || die_noformat "interactive confirmation not given"
-		fi ;;
-esac
+if [ "$MODE" = --auto ]; then
+	state=$(e2631-fwslot userdata-state) || die_noformat "cannot inspect mtd$idx"
+	case "$state" in
+		blank) target=blank ;;
+		ubi) format=0 ;;
+		*) die_noformat "cannot automatically initialize userdata ($state)" ;;
+	esac
+else
+	# A damaged volume may be unreadable even before we reach its EC header.
+	[ "${E2631_CONFIRM:-}" = ERASE_USERDATA_PARTITION ] ||
+		die_noformat "set E2631_CONFIRM=ERASE_USERDATA_PARTITION to erase and format mtd$idx"
+	printf 'All userdata files will be lost. Type ERASE_USERDATA_PARTITION to proceed: '
+	read -r answer && [ "$answer" = ERASE_USERDATA_PARTITION ] ||
+		die_noformat "interactive confirmation not given"
+	target=$answer
+fi
 
 if [ "$format" = 1 ]; then
+	# Only explicitly selected, byte-matched backups may enter marker recovery.
+	for backup do
+		name=${backup##*/}
+		e2631-nand-audit --repair "${name%.raw}" "$backup" || {
+			[ "$?" = 3 ] || die "recovery failed for $name; keep userdata offline"
+			echo "SKIP: $name failed testing, marker restored"
+		}
+	done
+	echo "APPLY: testing userdata blocks, keep power connected"
+	e2631-nand-audit --qualify "$target" || die "qualification failed; do not attach partially tested userdata"
 	echo "APPLY: ubiformat /dev/mtd$idx -y -q"
 	ubiformat "/dev/mtd$idx" -y -q || die "ubiformat failed; userdata may be partially formatted"
 fi
@@ -86,6 +117,7 @@ ubiattach -d 0 /dev/ubi_ctrl -m "$idx" || die "cannot attach userdata UBI"
 attached=1
 mnt=""
 cleanup() {
+	rmdir "$lock"
 	if [ -n "$mnt" ]; then
 		umount "$mnt" 2>/dev/null
 		rmdir "$mnt" 2>/dev/null
@@ -110,7 +142,7 @@ ubimkvol /dev/ubi0 -n 0 -N userdata -m || die "cannot create the userdata volume
 # first read-write mount of an empty volume.
 mnt=$(mktemp -d /tmp/e2631-udfmt.XXXXXX) || die "cannot create a temporary mountpoint"
 echo "APPLY: mount -t ubifs /dev/ubi0_0 $mnt  (creates the filesystem)"
-mount -t ubifs /dev/ubi0_0 "$mnt" || die "cannot initialize UBIFS on the new userdata volume"
+mount -t ubifs -o chk_data_crc /dev/ubi0_0 "$mnt" || die "cannot initialize UBIFS on the new userdata volume"
 umount "$mnt" || die "cannot unmount the initialized volume"
 rmdir "$mnt"
 mnt=""

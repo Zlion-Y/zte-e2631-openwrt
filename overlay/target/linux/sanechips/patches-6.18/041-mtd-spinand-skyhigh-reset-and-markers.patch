@@ -1,0 +1,71 @@
+From: E2631 OpenWrt contributors
+Subject: [PATCH] mtd: spinand: use reset loads on S35ML01G301 and check G3 BBMs
+
+Adapt stevenlinux's PR #16 (11295e9) to just the tested
+01:15 part. ZX QSPI can load all 2112 bytes at once. Reuse the reset
+variants for the dirmap, including the E2631 single-lane 0x02 opcode.
+
+--- a/drivers/mtd/nand/spi/skyhigh.c
++++ b/drivers/mtd/nand/spi/skyhigh.c
+@@ -87,7 +87,7 @@
+ 		     NAND_ECCREQ(6, 32),
+ 		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
+ 					      &write_cache_variants,
+-					      &update_cache_variants),
++					      &write_cache_variants),
+ 		     SPINAND_NO_RAW_ACCESS,
+ 		     SPINAND_ECCINFO(&skyhigh_spinand_ooblayout,
+ 				     skyhigh_spinand_ecc_get_status)),
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -507,6 +507,11 @@
+ 		if (!ret || ret > nbytes)
+ 			return -EIO;
+ 
++		/* A second reset load would discard the first fragment. */
++		if (ret < nbytes && spinand->op_templates->update_cache ==
++		    spinand->op_templates->write_cache)
++			return -EIO;
++
+ 		nbytes -= ret;
+ 		column += ret;
+ 		buf += ret;
+@@ -982,6 +987,30 @@
+ 	};
+ 	int ret;
+ 
++	/* SkyHigh G3, datasheet 002-19205, Bad Block Management.
++	 * Check byte zero on the second and last pages as well. Never
++	 * treat a failed marker transfer as permission to erase a block.
++	 * -EBADMSG concerns the payload, visible OOB was transferred.
++	 */
++	if (spinand->manufacturer == &skyhigh_spinand_manufacturer) {
++		req.mode = MTD_OPS_PLACE_OOB;
++		req.pos.page = 0;
++		ret = spinand_select_target(spinand, pos->target);
++		if (ret)
++			return true;
++		ret = spinand_read_page(spinand, &req);
++		if ((ret < 0 && ret != -EBADMSG) ||
++		    marker[0] != 0xff || marker[1] != 0xff)
++			return true;
++		req.pos.page = 1;
++		ret = spinand_read_page(spinand, &req);
++		if ((ret < 0 && ret != -EBADMSG) || marker[0] != 0xff)
++			return true;
++		req.pos.page = nanddev_pages_per_eraseblock(nand) - 1;
++		ret = spinand_read_page(spinand, &req);
++		return (ret < 0 && ret != -EBADMSG) || marker[0] != 0xff;
++	}
++
+ 	spinand_select_target(spinand, pos->target);
+ 
+ 	ret = spinand_read_page(spinand, &req);
+@@ -1017,6 +1046,7 @@
+ 	struct spinand_device *spinand = nand_to_spinand(nand);
+ 	u8 marker[2] = { };
+ 	struct nand_page_io_req req = {
++		.type = NAND_PAGE_WRITE,
+ 		.pos = *pos,
+ 		.ooboffs = 0,
+ 		.ooblen = sizeof(marker),

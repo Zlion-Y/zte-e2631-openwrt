@@ -59,7 +59,7 @@ migrate_and_enable() (
 	mnt=$(mktemp -d /tmp/e2631-adopt.XXXXXX) || exit 1
 	stage=""
 	trap '[ -z "$stage" ] || rm -rf "$stage"; umount "$mnt" 2>/dev/null; rmdir "$mnt"' EXIT
-	mount -t ubifs "$dev" "$mnt" || exit 1
+	mount -t ubifs -o chk_data_crc "$dev" "$mnt" || exit 1
 	if [ -d /overlay/upper ] && [ ! -e "$mnt/upper" ]; then
 		# Publish the migrated upper directory only after both tar commands
 		# finish, so a failed copy can be retried before extroot is enabled.
@@ -72,14 +72,24 @@ migrate_and_enable() (
 		echo "e2631-userdata: configuration migrated to the userdata volume" > /dev/kmsg
 	fi
 	umount "$mnt" || exit 1
+	# Drop the migration mount's page cache. A valid superblock alone
+	# does not establish that compressed data nodes survived programming.
+	mount -t ubifs -o ro,chk_data_crc "$dev" "$mnt" || exit 1
+	[ -d "$mnt/upper" ] && tar -C "$mnt" -cf - upper >/dev/null || exit 1
+	umount "$mnt" || exit 1
 	rmdir "$mnt"
 	trap - EXIT
-	uci set fstab.e2631_extroot.enabled='1' && uci commit fstab || exit 1
+	uci set fstab.e2631_extroot.options='rw,chk_data_crc' &&
+		uci set fstab.e2631_extroot.enabled='1' && uci commit fstab || exit 1
 	echo "e2631-userdata: extroot enabled - /overlay moves to the 47 MiB volume on the NEXT boot" > /dev/kmsg
 )
 
 start() {
 	if active; then
+		if ! grep -qs ' /overlay ubifs rw[, ]' /proc/mounts; then
+			echo "e2631-userdata: extroot is read-only; back up accessible files and recover offline" > /dev/kmsg
+			return 1
+		fi
 		echo "e2631-userdata: extroot is the live /overlay" > /dev/kmsg
 		return 0
 	fi
@@ -87,15 +97,14 @@ start() {
 		echo "e2631-userdata: persistent internal overlay is unavailable; deferring setup" > /dev/kmsg
 		return 0
 	fi
+	if [ "$(uci -q get fstab.e2631_extroot.enabled)" = 1 ]; then
+		echo "e2631-userdata: extroot mount failed; running on internal overlay, check credentials and recover userdata offline" > /dev/kmsg
+		return 1
+	fi
 	if ubifs_formatted; then
-		cur=$(uci -q get fstab.e2631_extroot.enabled)
-		if [ "$cur" = "1" ]; then
-			echo "e2631-userdata: volume ready and enabled; extroot engages on this boot" > /dev/kmsg
-			return 0
-		fi
 		migrate_and_enable && return 0
 		echo "e2631-userdata: formatted volume present, enable/migrate failed - staying on the internal overlay" > /dev/kmsg
-		return 0
+		return 1
 	fi
 	if ! autoadopt; then
 		echo "e2631-userdata: no formatted volume, staying on the internal overlay (to adopt the 47 MiB partition run /sbin/e2631-userdata-init)" > /dev/kmsg
@@ -105,7 +114,7 @@ start() {
 	if /sbin/e2631-userdata-init --auto > /dev/kmsg 2>&1; then
 		if ubifs_formatted; then
 			migrate_and_enable && return 0
-			echo "e2631-userdata: migration deferred to the next boot" > /dev/kmsg
+			echo "e2631-userdata: migration or data verification failed; staying on internal overlay" > /dev/kmsg
 		else
 			ubidetach -d 0 2>/dev/null
 			echo "e2631-userdata: no verified UBIFS volume; staying on the internal overlay" > /dev/kmsg
@@ -113,5 +122,5 @@ start() {
 	else
 		echo "e2631-userdata: auto-adopt failed - the internal overlay stays in charge; see 'logread | grep e2631-userdata'" > /dev/kmsg
 	fi
-	return 0
+	return 1
 }
