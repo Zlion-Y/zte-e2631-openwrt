@@ -1,8 +1,8 @@
 # ZTE ZXHN E2631 · OpenWrt
 
-[English](README.en.md) · [固件下载](https://github.com/Zlion-Y/zte-e2631-openwrt/releases/tag/v1.9.1)
+[English](README.en.md) · [V1.9.4 固件下载](https://github.com/Zlion-Y/zte-e2631-openwrt/releases/tag/v1.9.4) · [版本说明与验收](docs/relnotes-v1.9.4.md)
 
-中兴巡天 AX3000（ZXHN E2631，ZX279128S）的 OpenWrt 移植。v1.9.1 是迁移预发布，候选镜像已在 FORESEE F35SQA001G 批次实测。开发分支的识别范围与待测项见 [原厂 128 MiB SPI-NAND 覆盖表](docs/nand-128m-coverage.md)。
+中兴巡天 AX3000（ZXHN E2631，ZX279128S）的 OpenWrt 移植。V1.9.4 提供原厂网页刷机包和 OpenWrt 直升包。FORESEE `cd:71` 和 SkyHigh `01:15` 两个 SPI-NAND 批次已完成扩展存储恢复验收。[闪存覆盖与待测项](docs/nand-128m-coverage.md)
 
 > [!WARNING]
 > **刷机风险**：刷机可能导致设备无法启动、配置或数据丢失，并可能需要通过串口恢复。不同硬件和闪存批次的表现可能不同。
@@ -25,17 +25,17 @@
 | 有线 IPv4 / IPv6 | ✅ 转发正常 | 1 个千兆 WAN 口、3 个千兆 LAN 口。IPv4 支持 PPE 硬件卸载，IPv6 由 CPU 转发。 |
 | 无线硬件加速 | ⚠️ 部分卸载 | 默认 2.4 GHz HE40、5 GHz HE80。PPE/IDM 加速符合条件的 IPv4 流量，5 GHz 路由转发实测约 880–890 Mbps。[无线实测](docs/wifi-accel.md) |
 | CPU 转发 | ✅ 可用 | IPv6 和无线 TCP 上传数据走 CPU。纯 CPU 转发仍可跑满千兆。 |
-| 双槽与扩展存储 | ✅ 已实测 | 两个 28 MiB 固件槽可切换。RC4 默认在新装首启初始化并挂载 47 MiB `userdata`，失败时使用内置 overlay。首启自动挂载目前完成离线验证。 |
+| 双槽与扩展存储 | ✅ 已实测 | 两个 28 MiB 固件槽。47 MiB `userdata` 挂载失败时可回退到内置 JFFS2，并可通过 `e2631-userdata-init --rebuild` 离线验收各块、重建 UBIFS。 |
 
 ## 刷入与回退
 
 1. 备份配置及扩展存储数据，准备好串口恢复手段。
-2. **v1.9.0 用户请停用该版本的在线更新和系统内升级。** 先用 Release 附带的 `e2631-nand-audit --scan` 检查两个固件槽。目标槽无坏块标记时，切回原厂，从 `supgrade` 上传新版 `.bin`。目标槽已报坏时，先排查槽位。
+2. 优先切回原厂，通过 `supgrade` 上传 `stock-web.bin`。已运行合适版本的 OpenWrt 时，可按发布说明预检并上传 `unified.bin`。**v1.9.0 用户请走原厂网页路径。** 目标槽固件写入区域已有坏块标记时，先排查槽位。
 3. 新装默认管理地址为 `192.168.50.1`。首次进入时设置管理密码和 Wi-Fi 密码。需要回原厂时，确认原厂槽完整后运行 `e2631-fwslot switch` 并重启。
 
-[版本说明](docs/relnotes-v1.9.1.md) · [坏块检测与恢复](docs/nand-marker-recovery.md)
+[刷机必读](docs/relnotes-v1.9.4.md#刷机必读) · [坏块检测与恢复](docs/nand-marker-recovery.md)
 
-若启用条件满足，第二次启动仍无法读写挂载 `/overlay`，请按固件 BUG 报告。固件保留现有坏块标记，确认误标后再按块处理。
+`--rebuild` 会清空整个 47 MiB 分区。操作前请备份可读文件，并确认系统已从可写的内置 JFFS2 启动。
 
 ## 构建
 
