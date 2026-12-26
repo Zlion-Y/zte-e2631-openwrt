@@ -32,11 +32,13 @@
 # hang stays open: if the box dies during firmware download, the power cycle
 # leaves the pending marker and the next boot retries (after RETRY s).
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /lib/functions/e2631-wifi.sh
 
 DEFER=${1:-25}
 RETRY=${RETRY:-120}
 PENDING=/etc/e2631-wifi-boot-pending
 PROVISIONED=/etc/e2631-wifi-provisioned
+MODE=dual
 
 log() { echo "e2631-wifi-boot: $*" > /dev/kmsg; }
 
@@ -112,11 +114,18 @@ if [ -e /etc/e2631-wifi-noautoload ]; then
 	exit 0
 fi
 
-# A previous attempt never finished - it may be the one that killed the box.
-# Clear the marker and make the attempt in this boot after a grace period,
-# instead of skipping the whole boot and waiting for a human to reboot again.
+if [ -s /etc/config/wireless ]; then
+	e2631_wifi_seed_bssids || log "could not derive default AP MACs from the factory tag"
+fi
+
+# A previous dual-HIF attempt may have hung in the firmware DMA window.
+# Retry with one HIF when a reboot interrupted that attempt.
 if [ -e "$PENDING" ]; then
 	log "previous initialization unfinished; retrying in ${RETRY}s"
+	if [ "$(cat "$PENDING")" = dual ]; then
+		MODE=single
+		log "using single HIF after interrupted dual-HIF initialization"
+	fi
 	rm -f "$PENDING"
 	sync
 	sleep "$RETRY"
@@ -125,7 +134,8 @@ fi
 log "waiting ${DEFER}s"
 sleep "$DEFER"
 
-touch "$PENDING" || exit 1
+[ ! -e /etc/e2631-wifi-single-hif ] || MODE=single
+printf '%s\n' "$MODE" > "$PENDING" || exit 1
 sync
 
 wait_radio() {
@@ -138,12 +148,9 @@ wait_radio() {
 }
 
 if ! radio_ready; then
-	/sbin/e2631-wifi-on 0 || exit 1
-	if ! wait_radio; then
-		# The bind failed without hanging the box - the one case a rebind
-		# is documented to fix (known-issues WIFI-COLD-BIND-HANG).
-		log "radio not ready; rebinding once"
-		/sbin/e2631-wifi-on 0 || exit 1
+	if ! /sbin/e2631-wifi-on 0 "$MODE" || ! wait_radio; then
+		log "radio not ready; retrying with one HIF"
+		/sbin/e2631-wifi-on 0 single || exit 1
 		wait_radio || { log "MT7916 initialization failed"; exit 1; }
 	fi
 fi

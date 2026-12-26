@@ -13,6 +13,15 @@ LUCI_DEPENDS:= \
 	+ucode-mod-digest
 
 PKG_NAME:=luci-app-homeproxy
+# Vendored upstream snapshot fadaa676104f59ff6ace480a780a258d846d0aec.
+PKG_VERSION:=2026.10.02
+PKG_RELEASE:=2
+override LUCI_LANGUAGES:=
+
+define Build/Prepare/luci-app-homeproxy
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)/root/usr/lib/lua/luci/i18n
+	po2lmo ./po/zh_Hans/homeproxy.po $(PKG_BUILD_DIR)/root/usr/lib/lua/luci/i18n/homeproxy-bundled.zh-cn.lmo
+endef
 
 define Package/luci-app-homeproxy/conffiles
 /etc/config/homeproxy

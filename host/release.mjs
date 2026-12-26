@@ -224,7 +224,7 @@ console.log(`  sha256 ${crypto.createHash('sha256').update(buf).digest('hex')}`)
 // it is what writes the first image from the vendor side.
 const tool = files.find((f) => path.basename(f) === 'e2631-fwslot');
 if (tool) {
-  const dst = abs(path.join('out', 'e2631-fwslot'));
+  const dst = path.join(path.dirname(OUT), 'e2631-fwslot');
   fs.copyFileSync(tool, dst);
   console.log(`  tool   ${dst}  ${fs.statSync(dst).size} B, static`);
 } else {

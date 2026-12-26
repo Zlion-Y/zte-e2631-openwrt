@@ -1,0 +1,291 @@
+Subject: [PATCH] mt7915: add opt-in batching for non-WED TX-free tokens
+
+Remove up to sixteen tokens under one token lock. Process TX status and
+free the SKBs after unlocking. Flush pending completions before changing
+WCID and at the end of a notification, including a truncated one.
+Keep the default scalar path and expose counters for same-image A/B.
+
+diff --git a/mt76.h b/mt76.h
+index 819eaa0..48b60bd 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -2097,6 +2097,9 @@ static inline bool mt76_queue_is_npu_txfree(struct mt76_queue *q)
+ 
+ struct mt76_txwi_cache *
+ mt76_token_release(struct mt76_dev *dev, int token, bool *wake);
++void mt76_token_release_bulk(struct mt76_dev *dev, const u16 *tokens,
++			     struct mt76_txwi_cache **txwis, unsigned int count,
++			     bool *wake);
+ int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi);
+ void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked);
+ struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
+diff --git a/mt7915/debugfs.c b/mt7915/debugfs.c
+index 7e561a4..6b3c5da 100644
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1347,8 +1347,13 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
+ 					    mt7915_rdd_monitor);
+ 	}
+ 
+-	if (!ext_phy)
++	if (!ext_phy) {
+ 		dev->debugfs_dir = dir;
++		debugfs_create_atomic_t("tx_free_batch_calls", 0400, dir,
++					&dev->tx_free_batch_calls);
++		debugfs_create_atomic_t("tx_free_batch_tokens", 0400, dir,
++					&dev->tx_free_batch_tokens);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index d0d26ba..12798bb 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -20,6 +20,10 @@ module_param(sta_poll_ms, uint, 0644);
+ MODULE_PARM_DESC(sta_poll_ms, "min interval between station WTBL polls on tx-free, ms (0: every event)");
+ static unsigned long sta_poll_last;
+ 
++static bool tx_free_batch;
++module_param(tx_free_batch, bool, 0644);
++MODULE_PARM_DESC(tx_free_batch, "Batch non-WED TX-free token releases");
++
+ #define to_rssi(field, rcpi)	((FIELD_GET(field, rcpi) - 220) / 2)
+ 
+ static const struct mt7915_dfs_radar_spec etsi_radar_specs = {
+@@ -878,22 +882,77 @@ mt7915_mac_tx_free_done(struct mt7915_dev *dev,
+ 	}
+ }
+ 
++struct mt7915_tx_free_batch {
++	bool enabled;
++	unsigned int count;
++	u16 tokens[16];
++};
++
++static void
++mt7915_tx_free_flush(struct mt7915_dev *dev, struct mt7915_tx_free_batch *batch,
++		     struct ieee80211_sta *sta, struct list_head *free_list,
++		     bool *wake)
++{
++	struct mt76_txwi_cache *txwis[ARRAY_SIZE(batch->tokens)];
++	unsigned int i, count = batch->count;
++
++	if (!count)
++		return;
++
++	if (count == 1) {
++		txwis[0] = mt76_token_release(&dev->mt76, batch->tokens[0], wake);
++	} else {
++		mt76_token_release_bulk(&dev->mt76, batch->tokens, txwis, count, wake);
++		atomic_inc(&dev->tx_free_batch_calls);
++		atomic_add(count, &dev->tx_free_batch_tokens);
++	}
++	batch->count = 0;
++	for (i = 0; i < count; i++)
++		if (txwis[i])
++			mt76_connac2_txwi_free(&dev->mt76, txwis[i], sta, free_list);
++}
++
++static void
++mt7915_tx_free_token(struct mt7915_dev *dev, struct mt7915_tx_free_batch *batch,
++		     u16 token, struct ieee80211_sta *sta,
++		     struct list_head *free_list, bool *wake)
++{
++	struct mt76_txwi_cache *txwi;
++
++	if (batch->enabled) {
++		batch->tokens[batch->count++] = token;
++		if (batch->count == ARRAY_SIZE(batch->tokens))
++			mt7915_tx_free_flush(dev, batch, sta, free_list, wake);
++		return;
++	}
++
++	txwi = mt76_token_release(&dev->mt76, token, wake);
++	if (txwi)
++		mt76_connac2_txwi_free(&dev->mt76, txwi, sta, free_list);
++}
++
+ static void
+ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+ {
+ 	struct mt76_connac_tx_free *free = data;
+ 	__le32 *tx_info = (__le32 *)(data + sizeof(*free));
+ 	struct mt76_dev *mdev = &dev->mt76;
+-	struct mt76_txwi_cache *txwi;
++	struct mt7915_tx_free_batch batch = {
++		.enabled = READ_ONCE(tx_free_batch) &&
++			   !mtk_wed_device_active(&mdev->mmio.wed),
++	};
+ 	struct ieee80211_sta *sta = NULL;
+ 	struct mt76_wcid *wcid = NULL;
+ 	LIST_HEAD(free_list);
+ 	void *end = data + len;
+ 	bool v3, wake = false;
+ 	u16 total, count = 0;
+-	u32 txd = le32_to_cpu(free->txd);
+ 	__le32 *cur_info;
++	u32 txd;
+ 
++	if (WARN_ON_ONCE(len < (int)sizeof(*free)))
++		return;
++	txd = le32_to_cpu(free->txd);
+ 	mt7915_mac_tx_free_prepare(dev);
+ 
+ 	total = le16_get_bits(free->ctrl, MT_TX_FREE_MSDU_CNT);
+@@ -903,8 +962,8 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+ 		u32 msdu, info;
+ 		u8 i;
+ 
+-		if (WARN_ON_ONCE((void *)cur_info >= end))
+-			return;
++		if (WARN_ON_ONCE((void *)(cur_info + 1) > end))
++			break;
+ 
+ 		/*
+ 		 * 1'b1: new wcid pair.
+@@ -915,6 +974,8 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+ 			struct mt7915_sta *msta;
+ 			u16 idx;
+ 
++			/* All buffered completions still belong to the previous WCID. */
++			mt7915_tx_free_flush(dev, &batch, sta, &free_list, &wake);
+ 			idx = FIELD_GET(MT_TX_FREE_WLAN_ID, info);
+ 			wcid = mt76_wcid_ptr(dev, idx);
+ 			sta = wcid_to_sta(wcid);
+@@ -956,14 +1017,12 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+ 				msdu = FIELD_GET(MT_TX_FREE_MSDU_ID, info);
+ 			}
+ 			count++;
+-			txwi = mt76_token_release(mdev, msdu, &wake);
+-			if (!txwi)
+-				continue;
+-
+-			mt76_connac2_txwi_free(mdev, txwi, sta, &free_list);
++			mt7915_tx_free_token(dev, &batch, msdu, sta, &free_list,
++					     &wake);
+ 		}
+ 	}
+ 
++	mt7915_tx_free_flush(dev, &batch, sta, &free_list, &wake);
+ 	mt7915_mac_tx_free_done(dev, &free_list, wake);
+ }
+ 
+@@ -972,29 +1031,28 @@ mt7915_mac_tx_free_v0(struct mt7915_dev *dev, void *data, int len)
+ {
+ 	struct mt76_connac_tx_free *free = data;
+ 	__le16 *info = (__le16 *)(data + sizeof(*free));
+-	struct mt76_dev *mdev = &dev->mt76;
++	struct mt7915_tx_free_batch batch = {
++		.enabled = READ_ONCE(tx_free_batch) &&
++			   !mtk_wed_device_active(&dev->mt76.mmio.wed),
++	};
+ 	void *end = data + len;
+ 	LIST_HEAD(free_list);
+ 	bool wake = false;
+ 	u8 i, count;
+ 
++	if (WARN_ON_ONCE(len < (int)sizeof(*free)))
++		return;
+ 	mt7915_mac_tx_free_prepare(dev);
+ 
+ 	count = FIELD_GET(MT_TX_FREE_MSDU_CNT_V0, le16_to_cpu(free->ctrl));
+ 	if (WARN_ON_ONCE((void *)&info[count] > end))
+ 		return;
+ 
+-	for (i = 0; i < count; i++) {
+-		struct mt76_txwi_cache *txwi;
+-		u16 msdu = le16_to_cpu(info[i]);
+-
+-		txwi = mt76_token_release(mdev, msdu, &wake);
+-		if (!txwi)
+-			continue;
+-
+-		mt76_connac2_txwi_free(mdev, txwi, NULL, &free_list);
+-	}
++	for (i = 0; i < count; i++)
++		mt7915_tx_free_token(dev, &batch, le16_to_cpu(info[i]), NULL,
++				     &free_list, &wake);
+ 
++	mt7915_tx_free_flush(dev, &batch, NULL, &free_list, &wake);
+ 	mt7915_mac_tx_free_done(dev, &free_list, wake);
+ }
+ 
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 7ee9bed..f83b6fe 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -269,6 +269,8 @@ struct mt7915_dev {
+ 
+ 	const struct mt76_bus_ops *bus_ops;
+ 	struct mt7915_phy phy;
++	atomic_t tx_free_batch_calls;
++	atomic_t tx_free_batch_tokens;
+ 
+ 	/* monitor rx chain configured channel */
+ 	struct cfg80211_chan_def rdd2_chandef;
+diff --git a/tx.c b/tx.c
+index dc6a65d..3c74d58 100644
+--- a/tx.c
++++ b/tx.c
+@@ -1000,13 +1000,11 @@ int mt76_rx_token_consume(struct mt76_dev *dev, void *ptr,
+ }
+ EXPORT_SYMBOL_GPL(mt76_rx_token_consume);
+ 
+-struct mt76_txwi_cache *
+-mt76_token_release(struct mt76_dev *dev, int token, bool *wake)
++static __always_inline struct mt76_txwi_cache *
++mt76_token_release_locked(struct mt76_dev *dev, int token)
+ {
+ 	struct mt76_txwi_cache *txwi;
+ 
+-	spin_lock_bh(&dev->token_lock);
+-
+ 	txwi = idr_remove(&dev->token, token);
+ 	if (txwi) {
+ 		dev->token_count--;
+@@ -1025,16 +1023,44 @@ mt76_token_release(struct mt76_dev *dev, int token, bool *wake)
+ #endif
+ 	}
+ 
++	return txwi;
++}
++
++static void mt76_token_check_wake(struct mt76_dev *dev, bool *wake)
++{
+ 	if (wake && dev->token_count < dev->token_size - MT76_TOKEN_FREE_THR &&
+ 	    dev->phy.q_tx[0]->blocked)
+ 		*wake = true;
++}
+ 
++struct mt76_txwi_cache *
++mt76_token_release(struct mt76_dev *dev, int token, bool *wake)
++{
++	struct mt76_txwi_cache *txwi;
++
++	spin_lock_bh(&dev->token_lock);
++	txwi = mt76_token_release_locked(dev, token);
++	mt76_token_check_wake(dev, wake);
+ 	spin_unlock_bh(&dev->token_lock);
+ 
+ 	return txwi;
+ }
+ EXPORT_SYMBOL_GPL(mt76_token_release);
+ 
++void mt76_token_release_bulk(struct mt76_dev *dev, const u16 *tokens,
++			     struct mt76_txwi_cache **txwis, unsigned int count,
++			     bool *wake)
++{
++	unsigned int i;
++
++	spin_lock_bh(&dev->token_lock);
++	for (i = 0; i < count; i++)
++		txwis[i] = mt76_token_release_locked(dev, tokens[i]);
++	mt76_token_check_wake(dev, wake);
++	spin_unlock_bh(&dev->token_lock);
++}
++EXPORT_SYMBOL_GPL(mt76_token_release_bulk);
++
+ struct mt76_txwi_cache *
+ mt76_rx_token_release(struct mt76_dev *dev, int token)
+ {

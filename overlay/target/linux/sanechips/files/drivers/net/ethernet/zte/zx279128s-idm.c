@@ -38,6 +38,7 @@
  * across a re-init (no reset bit is known), so it is set up once per boot
  * and never torn down.
  */
+#include <linux/bitmap.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
@@ -58,6 +59,7 @@
 #include <linux/seq_file.h>
 #include <linux/tcp.h>
 #include <net/ip.h>
+#include <net/page_pool/helpers.h>
 #include "zx279128s-eth.h"
 
 #define ZX_IDM_REGS		0x1c8000	/* NPP + 0x8000 */
@@ -83,6 +85,7 @@
 
 #define ZX_IDM_POLL_US		250	/* without an interrupt */
 #define ZX_IDM_BACKSTOP_US	2000	/* with one: lost-edge backstop */
+#define ZX_IDM_MAX_COALESCE_US	250
 #define ZX_IDM_MAX_HOOKS	8	/* Wi-Fi netdevs with an upstream hook */
 
 /*
@@ -95,6 +98,24 @@ MODULE_PARM_DESC(idm, "offload flows to Wi-Fi stations through the IDM");
 static bool zx_idm_up = true;
 module_param_named(idm_up, zx_idm_up, bool, 0644);
 MODULE_PARM_DESC(idm_up, "also offload their ACKs (and UDP) from the stations");
+
+static bool zx_idm_rx_page_pool;
+module_param_named(idm_rx_page_pool, zx_idm_rx_page_pool, bool, 0644);
+MODULE_PARM_DESC(idm_rx_page_pool, "use recycled DMA pages to refill the IDM RX ring");
+
+static unsigned int zx_idm_coalesce_us;
+
+static int zx_idm_set_coalesce(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 0, ZX_IDM_MAX_COALESCE_US);
+}
+
+static const struct kernel_param_ops zx_idm_coalesce_ops = {
+	.set = zx_idm_set_coalesce,
+	.get = param_get_uint,
+};
+module_param_cb(idm_coalesce_us, &zx_idm_coalesce_ops, &zx_idm_coalesce_us, 0644);
+MODULE_PARM_DESC(idm_coalesce_us, "IDM RX interrupt deferral in us (0-250, 0 disables)");
 /*
  * The gmac interrupt and RPS live on CPU1 and the mt76 TX worker is moved to
  * CPU0 (e2631-netune); the IDM NAPI thread goes next to the gmac.
@@ -112,6 +133,9 @@ struct zx_idm {
 	dma_addr_t		rxr_dma, txr_dma;
 	void			*rxbuf[ZX_IDM_RX_N];
 	dma_addr_t		rxbuf_dma[ZX_IDM_RX_N];
+	struct page_pool	*rx_pool;
+	/* A runtime toggle takes effect on refill, so descriptor origins may mix. */
+	DECLARE_BITMAP(rx_pooled, ZX_IDM_RX_N);
 	unsigned int		rx_head;
 	struct sk_buff		*txskb[ZX_IDM_TX_N];
 	dma_addr_t		txskb_dma[ZX_IDM_TX_N];
@@ -131,8 +155,10 @@ struct zx_idm {
 	struct nf_hook_ops	hooks[ZX_IDM_MAX_HOOKS];
 
 	u64	rx, rx_bytes, rx_bad_len, rx_nomem, rx_nobr;
+	u32	rx_pool_packets, rx_pool_fallback;
 	u64	tx, tx_done, tx_full, tx_err, up_diverted;
 	u64	irqs, irqs_last, storms;
+	u32	polls, empty_polls, budget_polls;
 };
 
 static inline u32 zx_idm_rr(struct zx_idm *idm, u32 reg)
@@ -209,23 +235,49 @@ static unsigned int zx_idm_frame_len(const u8 *d, u32 w1)
 
 static int zx_idm_rx_buf(struct zx_idm *idm, unsigned int i, gfp_t gfp)
 {
-	void *buf = gfp == GFP_ATOMIC ? napi_alloc_frag(ZX_IDM_BUF_SZ) :
-					netdev_alloc_frag(ZX_IDM_BUF_SZ);
+	bool pooled = false;
 	dma_addr_t dma;
+	void *buf;
 
-	if (!buf)
-		return -ENOMEM;
-	dma = dma_map_single(idm->dev, buf + ZX_IDM_BUF_OFF, ZX_IDM_RX_MAX,
-			     DMA_FROM_DEVICE);
-	if (dma_mapping_error(idm->dev, dma)) {
-		skb_free_frag(buf);
-		return -ENOMEM;
+	if (idm->rx_pool && READ_ONCE(zx_idm_rx_page_pool)) {
+		unsigned int offset;
+		struct page *page;
+
+		page = page_pool_alloc_frag(idm->rx_pool, &offset, ZX_IDM_BUF_SZ, gfp);
+		if (page) {
+			buf = page_address(page) + offset;
+			dma = page_pool_get_dma_addr(page) + offset + ZX_IDM_BUF_OFF;
+			pooled = true;
+		} else {
+			idm->rx_pool_fallback++;
+		}
 	}
+	if (!pooled) {
+		buf = gfp == GFP_ATOMIC ? napi_alloc_frag(ZX_IDM_BUF_SZ) :
+					 netdev_alloc_frag(ZX_IDM_BUF_SZ);
+		if (!buf)
+			return -ENOMEM;
+		dma = dma_map_single(idm->dev, buf + ZX_IDM_BUF_OFF, ZX_IDM_RX_MAX,
+				     DMA_FROM_DEVICE);
+		if (dma_mapping_error(idm->dev, dma)) {
+			skb_free_frag(buf);
+			return -ENOMEM;
+		}
+	}
+	__assign_bit(i, idm->rx_pooled, pooled);
 	idm->rxbuf[i] = buf;
 	idm->rxbuf_dma[i] = dma;
 	idm->rxr[i * 2] = cpu_to_le32(dma);
 	idm->rxr[i * 2 + 1] = 0;
 	return 0;
+}
+
+static void zx_idm_rx_release(struct zx_idm *idm, void *buf, bool pooled)
+{
+	if (pooled)
+		page_pool_free_va(idm->rx_pool, buf, false);
+	else
+		skb_free_frag(buf);
 }
 
 static int zx_idm_rx(struct zx_idm *idm, int budget)
@@ -239,7 +291,8 @@ static int zx_idm_rx(struct zx_idm *idm, int budget)
 		u32 w1 = le32_to_cpu(idm->rxr[i * 2 + 1]);
 		void *buf = idm->rxbuf[i];
 		dma_addr_t dma = idm->rxbuf_dma[i];
-		unsigned int len = zx_idm_frame_len(buf + ZX_IDM_BUF_OFF, w1);
+		bool pooled = test_bit(i, idm->rx_pooled);
+		unsigned int len = 0;
 		struct sk_buff *skb = NULL;
 
 		if (unlikely(zx_idm_rx_buf(idm, i, GFP_ATOMIC))) {
@@ -247,15 +300,25 @@ static int zx_idm_rx(struct zx_idm *idm, int budget)
 			idm->rx_nomem++;
 			idm->rxr[i * 2 + 1] = 0;
 		} else {
-			dma_unmap_single(idm->dev, dma, ZX_IDM_RX_MAX, DMA_FROM_DEVICE);
+			if (pooled)
+				page_pool_dma_sync_for_cpu(idm->rx_pool, virt_to_head_page(buf),
+							   offset_in_page(buf) + ZX_IDM_BUF_OFF,
+							   ZX_IDM_RX_MAX);
+			else
+				dma_unmap_single(idm->dev, dma, ZX_IDM_RX_MAX, DMA_FROM_DEVICE);
+			len = zx_idm_frame_len(buf + ZX_IDM_BUF_OFF, w1);
 			if (likely(len >= ETH_HLEN && len <= ZX_IDM_RX_MAX))
 				skb = napi_build_skb(buf, ZX_IDM_BUF_SZ);
 			if (likely(skb)) {
+				if (pooled) {
+					skb_mark_for_recycle(skb);
+					idm->rx_pool_packets++;
+				}
 				skb_reserve(skb, ZX_IDM_BUF_OFF);
 				skb_put(skb, len);
 			} else {
 				idm->rx_bad_len++;
-				skb_free_frag(buf);
+				zx_idm_rx_release(idm, buf, pooled);
 			}
 		}
 		idm->rx_head = (i + 1) % ZX_IDM_RX_N;
@@ -481,11 +544,31 @@ bool zx_idm_up_ok(struct zx_eth_adapter *adapter, struct net_device *dev)
 static int zx_idm_poll(struct napi_struct *napi, int budget)
 {
 	struct zx_idm *idm = container_of(napi, struct zx_idm, napi);
+	unsigned long timeout = 0;
 	int done;
 
 	zx_idm_tx_reclaim(idm);
 	done = zx_idm_rx(idm, budget);
-	if (done < budget && napi_complete_done(napi, done) && idm->use_irq)
+	idm->polls++;
+	if (!done)
+		idm->empty_polls++;
+	if (done >= budget) {
+		if (budget)
+			idm->budget_polls++;
+		return done;
+	}
+
+	if (READ_ONCE(idm->use_irq) && !READ_ONCE(idm->stopped))
+		timeout = READ_ONCE(zx_idm_coalesce_us) * NSEC_PER_USEC;
+	/* NAPI's timer repolls once after a batch while RX interrupts stay
+	 * masked. An empty poll rearms the IRQ. No packets enter GRO here.
+	 */
+	if (unlikely(READ_ONCE(napi->gro_flush_timeout) != timeout)) {
+		WRITE_ONCE(napi->gro_flush_timeout, timeout);
+		WRITE_ONCE(napi->defer_hard_irqs, timeout ? 1 : 0);
+	}
+	if (napi_complete_done(napi, done) && READ_ONCE(idm->use_irq) &&
+	    !READ_ONCE(idm->stopped))
 		zx_idm_wr(idm, ZX_IDM_IRQ_MASK,
 			  zx_idm_rr(idm, ZX_IDM_IRQ_MASK) & ~ZX_IDM_IRQ_RX);
 	return done;
@@ -509,7 +592,7 @@ static enum hrtimer_restart zx_idm_timer(struct hrtimer *t)
 		/* more than one interrupt per microsecond: stuck, poll instead */
 		if (idm->irqs - idm->irqs_last > ZX_IDM_BACKSTOP_US) {
 			idm->storms++;
-			idm->use_irq = false;
+			WRITE_ONCE(idm->use_irq, false);
 			zx_idm_wr(idm, ZX_IDM_IRQ_MASK, ZX_IDM_IRQ_ALL);
 			disable_irq_nosync(idm->irq);
 			dev_warn(idm->adapter->dev, "IDM: interrupt storm, polling\n");
@@ -541,6 +624,9 @@ static int zx_idm_show(struct seq_file *s, void *data)
 	rcu_read_unlock();
 	seq_printf(s, "rx=%llu rx_bytes=%llu rx_bad_len=%llu rx_nomem=%llu rx_nobr=%llu\n",
 		   idm->rx, idm->rx_bytes, idm->rx_bad_len, idm->rx_nomem, idm->rx_nobr);
+	seq_printf(s, "rx_pool_available=%u rx_pool_enabled=%u rx_pool_packets=%u rx_pool_fallback=%u\n",
+		   !!idm->rx_pool, !!idm->rx_pool && READ_ONCE(zx_idm_rx_page_pool),
+		   READ_ONCE(idm->rx_pool_packets), READ_ONCE(idm->rx_pool_fallback));
 	seq_printf(s, "tx=%llu tx_done=%llu tx_full=%llu tx_err=%llu inflight=%u up_diverted=%llu\n",
 		   idm->tx, idm->tx_done, idm->tx_full, idm->tx_err, idm->tx_inflight,
 		   idm->up_diverted);
@@ -548,6 +634,10 @@ static int zx_idm_show(struct seq_file *s, void *data)
 		   idm->irqs, idm->irq, idm->storms,
 		   idm->napi.thread ? idm->napi.thread->comm : "-",
 		   idm->napi.thread ? task_cpu(idm->napi.thread) : -1);
+	seq_printf(s, "coalesce_us=%lu polls=%u empty_polls=%u budget_polls=%u\n",
+		   READ_ONCE(idm->napi.gro_flush_timeout) / NSEC_PER_USEC,
+		   READ_ONCE(idm->polls), READ_ONCE(idm->empty_polls),
+		   READ_ONCE(idm->budget_polls));
 	return 0;
 }
 
@@ -597,8 +687,12 @@ static int zx_idm_hw_init(struct zx_idm *idm)
 
 err_bufs:
 	while (i--) {
-		dma_unmap_single(idm->dev, idm->rxbuf_dma[i], ZX_IDM_RX_MAX, DMA_FROM_DEVICE);
-		skb_free_frag(idm->rxbuf[i]);
+		bool pooled = test_bit(i, idm->rx_pooled);
+
+		if (!pooled)
+			dma_unmap_single(idm->dev, idm->rxbuf_dma[i], ZX_IDM_RX_MAX,
+					 DMA_FROM_DEVICE);
+		zx_idm_rx_release(idm, idm->rxbuf[i], pooled);
 	}
 	dma_free_coherent(idm->dev, (ZX_IDM_RX_N + ZX_IDM_TX_N) * 8, idm->rxr, idm->rxr_dma);
 	return -ENOMEM;
@@ -611,6 +705,13 @@ err_bufs:
 int zx_idm_init(struct zx_eth_adapter *adapter)
 {
 	struct device *dev = adapter->dev;
+	struct page_pool_params pool_params = {
+		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+		.pool_size = ZX_IDM_RX_N / 2,
+		.nid = NUMA_NO_NODE,
+		.dma_dir = DMA_FROM_DEVICE,
+		.max_len = PAGE_SIZE,
+	};
 	struct platform_device *pdev;
 	struct zx_idm *idm;
 	int ret;
@@ -646,13 +747,23 @@ int zx_idm_init(struct zx_eth_adapter *adapter)
 		ret = -ENOMEM;
 		goto err_pdev;
 	}
+	netif_napi_add(idm->napi_dev, &idm->napi, zx_idm_poll);
+	pool_params.dev = idm->dev;
+	pool_params.napi = &idm->napi;
+	idm->rx_pool = page_pool_create(&pool_params);
+	if (IS_ERR(idm->rx_pool)) {
+		dev_warn(dev, "IDM: no RX page pool (%ld)\n", PTR_ERR(idm->rx_pool));
+		idm->rx_pool = NULL;
+	}
 	ret = zx_idm_hw_init(idm);
 	if (ret) {
 		dev_warn(dev, "IDM: engine init failed (%d), not used\n", ret);
+		if (idm->rx_pool)
+			page_pool_destroy(idm->rx_pool);
+		netif_napi_del(&idm->napi);
 		free_netdev(idm->napi_dev);
 		goto err_pdev;
 	}
-	netif_napi_add(idm->napi_dev, &idm->napi, zx_idm_poll);
 	napi_enable(&idm->napi);
 	if (zx_idm_napi_cpu >= 0 && zx_idm_napi_cpu < nr_cpu_ids &&
 	    !dev_set_threaded(idm->napi_dev, NETDEV_NAPI_THREADED_ENABLED) &&

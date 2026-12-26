@@ -78,3 +78,54 @@ re-init 保留环位置和空闲计数（没找到复位位），故每次启动
 两核仍有余量；1 GiB 下载 sha256 与源一致；IDM 零 bad_len/nomem、上行 ACK 卸载计数正常、
 中断模式无风暴。运行态在 `/sys/kernel/debug/92000000.ethernet/idm`。运行时开关(A/B)：
 模块参数 `zx279128s-eth.idm=`（下行）、`idm_up=`（上行 ACK）。
+
+## RC5 收包中断合并实验
+
+E2631 FORESEE 样机运行 RC4 时，5 GHz 下行约 945 Mbps 的区间内，IDM 每秒约 8,200 次中断，
+线程化 NAPI 占约 47% 单核。RC5 增加 `/sys/module/zx279128s_eth/parameters/idm_coalesce_us`，
+默认 `0`。`125` 或 `200` 可用于同速率对照。处理完一批包后，NAPI 在短暂屏蔽 RX 中断期间定时再取一批，
+空轮询恢复中断。原有丢中断兜底轮询仍在。该参数仅在 IDM 中断模式生效。
+
+同一台手机、同一信道和相同吞吐下，交替测 `0 → 200 → 0`，记录两核 CPU、IDM IRQ、
+`polls`、`empty_polls`、`budget_polls`、吞吐、重传和小流量延迟。置回 `0` 即恢复原中断时序。
+RC5 的首次配置也会用每台设备 `tag` 中的 MAC 为两个默认 AP 派生独立 BSSID，已有手动 MAC 设置优先。
+
+## RC6 发送完成批量回收实验
+
+RC5 的手机测速中，中断合并把约 952 Mbps 下行时的 IDM 硬中断从每秒 8,436 次降到 13 次，
+双核平均占用从 78.0% 降到 75.9%。另一次约 738 Mbps 的指令采样同时看到 IDM/网桥交付、
+`mac80211` 发送调度和 `mt76` 发送完成线程占用 CPU。
+
+RC6 在 MT7916 的非 WED 发送完成路径上增加 `/sys/module/mt7915e/parameters/tx_free_batch`。
+设为 `Y` 后，同一通知及同一 WCID 的 token 每次最多回收 16 个，完成状态和释放包仍在锁外处理。
+默认 `N`，无需重载驱动即可切换。对照时把 IDM 合并固定在 `0`，记录相同吞吐下的每核 CPU、
+`mt76` 发送完成采样、重传和位于首个 PHY 的 `mt76` debugfs 目录下的 `tx_free_batch_calls`、
+`tx_free_batch_tokens`。两计数的增量比值给出实际平均批量。单 token 通知沿用原路径。
+
+## RC7 IDM RX 缓冲回收实验
+
+原厂 8B8 的 IDM 和 MT7916 会重复使用收发缓冲。RC7 在 IDM RX 环使用 Linux page pool
+保留页的 DMA 映射。MT7916 发送完成释放 skb 后，页片可用于下次补环。包仍走网桥现有的
+出口选择、VLAN、隔离和过滤逻辑。
+
+`/sys/module/zx279128s_eth/parameters/idm_rx_page_pool` 默认是 `N`，可运行时切换。
+新设置从下一次补环开始作用。每个描述符独立记录缓冲来源，切换后旧缓冲按原方式回收。
+测 `N → Y → N` 时，每次切换后先让 IDM 接收至少一圈（2048 包），以 debugfs 的
+`rx_pool_available`、`rx_pool_packets` 和 `rx_pool_fallback` 确认实际使用情况。
+固定 IDM 中断合并为 `0`、MT7916 批量回收为 `N`，用相同速率、相近 IDM 命中率的
+5 GHz 下行对比双核 CPU、IDM NAPI、重传和延迟。用大文件下载的 SHA-256 和 IDM
+`rx_bad_len`、`rx_nomem` 检查数据完整性与补环错误。
+
+## RC9 公网测试基线
+
+RC9 默认采用 RC7 公网测速的基线，IDM 中断合并为 `0`，页池和 MT7916 软件批量回收
+均为 `N`。RC7 在此配置下测到 710 Mbps／双核平均 CPU 59.8%，另一个 745 Mbps 窗口为
+63.9%。RC5 的 `200` 在约 952 Mbps 的一次同速率对照中少用 2.1 个百分点，可在 RC9
+用运行时开关复测。ZMesh 默认关闭，测速基线应先在此状态下采集。
+
+## RC15 双 HIF
+
+E2631 启动时先绑定 `14c3:790a`，再绑定 `14c3:7906`。两条 HIF 配对成功后，启用
+5 GHz 的 PCIe1 TX19 队列与对应路由位。单 HIF 对照可在设备上创建
+`/etc/e2631-wifi-single-hif` 后重启。删除该文件后重启可再次试验双 HIF。
+开机检测到上一轮双 HIF 初始化中断时，本次开机改用单 HIF。

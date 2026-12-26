@@ -10,10 +10,10 @@
 # with a single kernel byte altered" are both gates, not information.
 set -eu
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-WS="$(cd "$REPO/.." && pwd)"                  # the workspace; out/ lives here, not in git
+. "$REPO/scripts/env.sh"
 SRC="$REPO/overlay/package/firmware/e2631-fwslot/src/e2631-fwslot.c"
 BIN=${BIN:-/tmp/e2631-fwslot-native}
-FIX="$WS/out/fixture"
+FIX="$E2631_OUT/fixture"
 
 [ -f "$SRC" ] || { echo "no $SRC" >&2; exit 1; }
 gcc -std=gnu11 -Wall -Wextra -Werror -o "$BIN" "$SRC"
@@ -60,3 +60,10 @@ if "$BIN" check "$FIX/fixture-broken.bin" >/dev/null 2>&1; then
 	exit 1
 fi
 echo "PASS: rejects the same package with one kernel byte changed"
+
+if "$BIN" check "$FIX/fixture-old-header.bin" >"$E2631_OUT/old-header-check.log" 2>&1; then
+	echo "FAIL: the tool accepted an OpenWrt header inside the writable rootfs" >&2
+	exit 1
+fi
+grep -q 'conflicts with the E2631 slot geometry' "$E2631_OUT/old-header-check.log"
+echo "PASS: rejects a valid package with the old header offset"

@@ -1,0 +1,95 @@
+Subject: [PATCH] mtd: spinand: expose E2631 identification and opt-in readback
+
+Print the captured identifier bytes for comparison with stock. Allow ECC
+readback of normal writes in the E2631 userdata range, based on PR #21.
+Keep it disabled by default and never apply it to firmware slots.
+
+Link: https://github.com/Zlion-Y/zte-e2631-openwrt/pull/21
+---
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -938,6 +938,10 @@
+ 	return ret ? ret : max_bitflips;
+ }
+ 
++static bool e2631_verify_userdata;
++module_param(e2631_verify_userdata, bool, 0644);
++MODULE_PARM_DESC(e2631_verify_userdata, "Verify E2631 userdata page programs with ECC readback");
++
+ static int spinand_mtd_write(struct mtd_info *mtd, loff_t to,
+ 			     struct mtd_oob_ops *ops)
+ {
+@@ -945,10 +949,24 @@
+ 	struct nand_device *nand = mtd_to_nanddev(mtd);
+ 	struct nand_io_iter iter;
+ 	bool disable_ecc = false;
++	u32 range[2];
++	u8 *verify = NULL;
++	u64 end;
+ 	int ret = 0;
+ 
+ 	if (ops->mode == MTD_OPS_RAW || !mtd->ooblayout)
+ 		disable_ecc = true;
++
++	if (READ_ONCE(e2631_verify_userdata) && !disable_ecc && ops->len &&
++	    !of_property_read_u32_array(mtd_get_of_node(mtd),
++					"zte,volatile-bad-block-range", range, 2)) {
++		end = (u64)range[0] + range[1];
++		if (to < end && (to >= range[0] || ops->len > range[0] - to)) {
++			verify = kmalloc(mtd->writesize, GFP_NOFS);
++			if (!verify)
++				return -ENOMEM;
++		}
++	}
+ 
+ 	mutex_lock(&spinand->lock);
+ 
+@@ -964,11 +982,38 @@
+ 		if (ret)
+ 			break;
+ 
++		if (verify && iter.req.datalen) {
++			loff_t offset = nanddev_pos_to_offs(nand, &iter.req.pos);
++			struct nand_page_io_req read = {
++				.type = NAND_PAGE_READ,
++				.pos = iter.req.pos,
++				.dataoffs = iter.req.dataoffs,
++				.datalen = iter.req.datalen,
++				.databuf.in = verify,
++				.mode = MTD_OPS_PLACE_OOB,
++			};
++
++			if (offset >= range[0] && offset < end) {
++				ret = spinand_read_page(spinand, &read);
++				if (ret >= 0 && memcmp(verify, iter.req.databuf.out, read.datalen))
++					ret = -EIO;
++				if (ret < 0) {
++					pr_err_ratelimited("userdata verify failed at 0x%llx (%d)\n",
++							   offset, ret);
++					if (ret == -EBADMSG)
++						ret = -EIO;
++					break;
++				}
++				ret = 0;
++			}
++		}
++
+ 		ops->retlen += iter.req.datalen;
+ 		ops->oobretlen += iter.req.ooblen;
+ 	}
+ 
+ 	mutex_unlock(&spinand->lock);
++	kfree(verify);
+ 
+ 	return ret;
+ }
+@@ -1631,7 +1676,8 @@
+ 	}
+ 
+ 	dev_info(&spinand->spimem->spi->dev,
+-		 "%s SPI NAND was found.\n", spinand->manufacturer->name);
++		 "%s SPI NAND found, READ ID bytes: %*phC\n",
++		 spinand->manufacturer->name, SPINAND_MAX_ID_LEN, spinand->id.data);
+ 	dev_info(&spinand->spimem->spi->dev,
+ 		 "%llu MiB, block size: %zu KiB, page size: %zu, OOB size: %u\n",
+ 		 nanddev_size(nand) >> 20, nanddev_eraseblock_size(nand) >> 10,

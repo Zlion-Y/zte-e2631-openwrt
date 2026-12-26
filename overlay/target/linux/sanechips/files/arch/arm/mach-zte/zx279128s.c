@@ -4,6 +4,7 @@
  */
 
 #include <asm/mach/arch.h>
+#include <linux/bitfield.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/of.h>
@@ -55,6 +56,51 @@ static int __init zx279128s_acp_init(void)
 /* before customize_machine() creates the platform devices */
 postcore_initcall(zx279128s_acp_init);
 
+/* Stock getbootsel() reads TOP_MISC[7:6] and clears the NAND pinmux word
+ * in parallel mode. Do this before the default OF platform population.
+ */
+static void __init zx279128s_select_nand(void)
+{
+	static struct property status = {
+		.name = "status",
+		.length = sizeof("okay"),
+		.value = "okay",
+	};
+	struct device_node *root __free(device_node) = of_find_node_by_path("/");
+	struct device_node *node __free(device_node) = NULL;
+	void __iomem *reg;
+	u32 bootsel;
+
+	if (!root || !of_property_present(root, "zte,boot-nand-controllers"))
+		return;
+	reg = ioremap(0x94000040, sizeof(u32));
+	if (!reg)
+		return;
+	bootsel = FIELD_GET(GENMASK(7, 6), readl(reg));
+	iounmap(reg);
+	switch (bootsel) {
+	case 1:
+		node = of_parse_phandle(root, "zte,boot-nand-controllers", 0);
+		if (!node)
+			return;
+		reg = ioremap(0x94200008, sizeof(u32));
+		if (!reg)
+			return;
+		writel(0, reg);
+		readl(reg);
+		iounmap(reg);
+		break;
+	case 3:
+		node = of_parse_phandle(root, "zte,boot-nand-controllers", 1);
+		break;
+	default:
+		pr_warn("zx279128s: unsupported NAND boot selection %u\n", bootsel);
+		return;
+	}
+	if (node && !of_update_property(node, &status))
+		pr_info("zx279128s: bootsel=%u NAND controller %pOF\n", bootsel, node);
+}
+
 static const char *const zx279128s_dt_compat[] __initconst = {
 	"zte,zx279128s",
 	NULL,
@@ -62,6 +108,7 @@ static const char *const zx279128s_dt_compat[] __initconst = {
 
 DT_MACHINE_START(ZX279128S, "ZTE zx279128s (Device Tree)")
 	.dt_compat	= zx279128s_dt_compat,
+	.init_machine	= zx279128s_select_nand,
 	/* Keep the L2 cache setup of the boot loader and the device tree */
 	.l2c_aux_val	= 0,
 	.l2c_aux_mask	= ~0,

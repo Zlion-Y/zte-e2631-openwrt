@@ -9,7 +9,7 @@
 #     different root ports; loading them in parallel, or letting the PCI core
 #     autoprobe the ext-HIF first, produced the dual-HIF setup that died the
 #     moment a client associated. Binding only 0x7906 with autoprobe off fixed
-#     that, and 790a has stayed unbound since.
+#     that. The deferred loader now handles the tested PCIe1 TX19 routing.
 #  3) loading the module from here (START=05, still inside rc.d) is where the
 #     boot-time stall lived: the console died inside the firmware-DMA window,
 #     before ssh came up, so a bad boot was unrecoverable without opening the

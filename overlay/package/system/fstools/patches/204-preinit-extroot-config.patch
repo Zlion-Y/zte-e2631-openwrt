@@ -1,0 +1,25 @@
+Subject: [PATCH] block: allow a verified extroot prepared during preinit
+
+Try the fstab prepared by the board before consulting the persistent
+overlay. Continue normal discovery and the internal overlay on errors.
+
+--- a/block.c
++++ b/block.c
+@@ -1670,6 +1670,7 @@ static int main_extroot(int argc, char **argv)
+ {
+ 	struct probe_info *pr;
+ 	char blkdev_path[32] = { 0 };
++	char *preinit_config = getenv("E2631_EXTROOT_CONFIG");
+ 	int err = -1;
+ #ifdef UBIFS_EXTROOT
+ 	libubi_t libubi;
+@@ -1689,6 +1690,9 @@ static int main_extroot(int argc, char **argv)
+ 	/* enable LOG_INFO messages */
+ 	ulog_threshold(LOG_INFO);
+ 
++	if (preinit_config && *preinit_config && !mount_extroot(preinit_config))
++		return 0;
++
+ 	/* try the currently mounted overlay if exists */
+ 	err = mount_extroot("/tmp/overlay");
+ 	if (!err)

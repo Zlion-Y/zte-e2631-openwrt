@@ -55,7 +55,9 @@ g_ash() {	# the scripts that get put on the device, under the device's shell
 
 g_slot_tool() {	# compiles with -Werror, then parses a good and a bad package
 	command -v gcc >/dev/null 2>&1 || { echo "no gcc: e2631-fwslot was not compiled here"; return 77; }
-	if [ ! -f "$E2631_OUT/fixture/fixture.bin" ]; then
+	if [ ! -f "$E2631_OUT/fixture/fixture.bin" ] ||
+	   [ ! -f "$E2631_OUT/fixture/fixture-broken.bin" ] ||
+	   [ ! -f "$E2631_OUT/fixture/fixture-old-header.bin" ]; then
 		if command -v node >/dev/null 2>&1; then
 			node "$E2631_KIT/tools/make_fixture.mjs" "$E2631_OUT/fixture" >/dev/null || {
 				echo "make_fixture.mjs failed"; return 1; }
@@ -103,7 +105,12 @@ g_apply() {
 	bash "$E2631_KIT/wsl/apply-gate.sh"
 }
 
+g_userdata() {
+	bash "$E2631_KIT/tests/test_userdata_gate.sh"
+}
+
 run "upgrade failure paths (python)" g_upgrade
+run "userdata initialization and activation" g_userdata
 run "apply.sh fail-fast + structural assertions" g_apply
 run "shell syntax (bash -n)" g_shell
 run "javascript (node --check)" g_js

@@ -1,0 +1,265 @@
+Subject: [PATCH] mtd: spinand: add explicit E2631 blank-block qualification
+
+Adapt PR #21 page-distinct complementary patterns for one blank, unmarked
+userdata block with the existing offline MTD lock. Preserve all markers
+on the test path. In recovery, attempt to restore the already-verified
+marker when an erase failure left the block unmarked.
+
+Link: https://github.com/Zlion-Y/zte-e2631-openwrt/pull/21
+---
+--- a/include/linux/mtd/mtd.h
++++ b/include/linux/mtd/mtd.h
+@@ -354,6 +354,7 @@
+ 	int (*_block_isbad) (struct mtd_info *mtd, loff_t ofs);
+ 	int (*_block_markbad) (struct mtd_info *mtd, loff_t ofs);
+ 	int (*_recover_userdata_block)(struct mtd_info *mtd, loff_t ofs, u32 raw_crc);
++	int (*_test_blank_userdata_block)(struct mtd_info *mtd, loff_t ofs, u32 reserved);
+ 	int (*_max_bad_blocks) (struct mtd_info *mtd, loff_t ofs, size_t len);
+ 	int (*_suspend) (struct mtd_info *mtd);
+ 	void (*_resume) (struct mtd_info *mtd);
+--- a/drivers/mtd/mtdchar.c
++++ b/drivers/mtd/mtdchar.c
+@@ -827,22 +827,28 @@
+ 	__u32 offset, raw_crc;
+ };
+ #define E2631_RECOVER_BAD_BLOCK _IOW('M', 0xf0, struct e2631_recover_block)
+-
+-static int mtdchar_recover_userdata(struct mtd_info *mtd, void __user *arg)
++#define E2631_TEST_BLANK_BLOCK _IOW('M', 0xf1, struct e2631_recover_block)
++
++static int mtdchar_userdata_block(struct mtd_info *mtd, unsigned int cmd,
++				  void __user *arg)
+ {
+ 	struct mtd_info *master = mtd_get_master(mtd);
+ 	struct e2631_recover_block req;
++	int (*operation)(struct mtd_info *, loff_t, u32);
+ 	int ret;
+ 
+ 	if (!capable(CAP_SYS_RAWIO) || !(mtd->flags & MTD_WRITEABLE))
+ 		return -EPERM;
+-	if (!master->_recover_userdata_block || mtd->parent != master ||
++	operation = cmd == E2631_TEST_BLANK_BLOCK ? master->_test_blank_userdata_block :
++		    master->_recover_userdata_block;
++	if (!operation || mtd->parent != master ||
+ 	    strcmp(mtd->name, "userdata") || mtd->part.offset != 0x03f00000 ||
+ 	    mtd->size != 0x02f00000 || mtd->erasesize != 0x20000)
+ 		return -EOPNOTSUPP;
+ 	if (copy_from_user(&req, arg, sizeof(req)))
+ 		return -EFAULT;
+-	if (req.offset >= mtd->size || req.offset % mtd->erasesize)
++	if (req.offset >= mtd->size || req.offset % mtd->erasesize ||
++	    (cmd == E2631_TEST_BLANK_BLOCK && req.raw_crc))
+ 		return -EINVAL;
+ 
+ 	/* One registration reference and this descriptor are the only users.
+@@ -852,7 +858,7 @@
+ 	if (kref_read(&mtd->refcnt) != 2)
+ 		ret = -EBUSY;
+ 	else
+-		ret = master->_recover_userdata_block(master,
++		ret = operation(master,
+ 				mtd->part.offset + req.offset, req.raw_crc);
+ 	mutex_unlock(&mtd_table_mutex);
+ 	return ret;
+@@ -873,10 +879,10 @@
+ 	 * Check the file mode to require "dangerous" commands to have write
+ 	 * permissions.
+ 	 */
+-	if (cmd == E2631_RECOVER_BAD_BLOCK) {
++	if (cmd == E2631_RECOVER_BAD_BLOCK || cmd == E2631_TEST_BLANK_BLOCK) {
+ 		if (!(file->f_mode & FMODE_WRITE))
+ 			return -EPERM;
+-		return mtdchar_recover_userdata(mtd, argp);
++		return mtdchar_userdata_block(mtd, cmd, argp);
+ 	}
+ 
+ 	switch (cmd) {
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -1101,6 +1101,7 @@
+ 	struct spinand_device *spinand = nand_to_spinand(nand);
+ 	u8 marker[2] = { };
+ 	struct nand_page_io_req req = {
++		.type = NAND_PAGE_WRITE,
+ 		.pos = *pos,
+ 		.ooboffs = 0,
+ 		.ooblen = sizeof(marker),
+@@ -1202,7 +1203,7 @@
+ }
+ 
+ static int spinand_recover_check(struct spinand_device *spinand, struct nand_pos pos,
+-				 bool erased, u32 raw_crc)
++				 bool erased, u32 raw_crc, bool visible_oob)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+ 	struct mtd_info *mtd = nanddev_to_mtd(nand);
+@@ -1211,7 +1212,8 @@
+ 		.pos = pos,
+ 		.datalen = mtd->writesize,
+ 		.ooblen = mtd->oobsize,
+-		.mode = MTD_OPS_RAW,
++		.mode = visible_oob && (spinand->flags & SPINAND_NO_RAW_ACCESS) ?
++			MTD_OPS_PLACE_OOB : MTD_OPS_RAW,
+ 	};
+ 	u8 *page = kmalloc(page_size, GFP_KERNEL);
+ 	u8 *oob;
+@@ -1249,33 +1251,140 @@
+ 	return ret;
+ }
+ 
++static bool spinand_userdata_block_allowed(struct mtd_info *mtd, loff_t ofs)
++{
++	u32 range[2];
++
++	return !of_property_read_u32_array(mtd_get_of_node(mtd),
++					   "zte,volatile-bad-block-range", range, 2) &&
++	       range[0] == 0x03f00000 && range[1] == 0x02f00000 &&
++	       ofs >= range[0] && ofs < (loff_t)range[0] + range[1] &&
++	       ofs < mtd->size && !(ofs % 0x20000) &&
++	       mtd->erasesize == 0x20000 && mtd->writesize == 2048 &&
++	       (mtd->oobsize == 64 || mtd->oobsize == 96 || mtd->oobsize == 128);
++}
++
+ static int spinand_recover_userdata_block(struct mtd_info *mtd, loff_t ofs, u32 raw_crc)
+ {
+ 	struct nand_device *nand = mtd_to_nanddev(mtd);
+ 	struct spinand_device *spinand = nand_to_spinand(nand);
+ 	struct nand_pos pos;
+-	u32 range[2];
+-	int ret = -EPERM;
+-
+-	if (of_property_read_u32_array(mtd_get_of_node(mtd), "zte,volatile-bad-block-range", range, 2) ||
+-	    range[0] != 0x03f00000 || range[1] != 0x02f00000 || ofs < range[0] ||
+-	    ofs >= (loff_t)range[0] + range[1] || ofs % 0x20000 ||
+-	    mtd->erasesize != 0x20000 || mtd->writesize != 2048 ||
+-	    (mtd->oobsize != 64 && mtd->oobsize != 128) || ofs >= mtd->size)
++	int ret = -EPERM, marker_ret;
++
++	if (!spinand_userdata_block_allowed(mtd, ofs) || mtd->oobsize == 96 ||
++	    spinand->flags & SPINAND_NO_RAW_ACCESS || mtd_check_expert_analysis_mode())
+ 		return -EOPNOTSUPP;
+ 
+ 	nanddev_offs_to_pos(nand, ofs, &pos);
+ 	mutex_lock(&spinand->lock);
+ 	if (!nanddev_isbad(nand, &pos) || nanddev_isreserved(nand, &pos))
+ 		goto out;
+-	ret = spinand_recover_check(spinand, pos, false, raw_crc);
++	ret = spinand_recover_check(spinand, pos, false, raw_crc, false);
++	if (ret)
++		goto out;
++	ret = spinand_erase(nand, &pos);
++	if (!ret)
++		ret = spinand_recover_check(spinand, pos, true, 0, false);
++	if (ret && !spinand_isbad(nand, &pos)) {
++		/* An interrupted erase can clear the original marker. Restore
++		 * it only on the block whose backup was checked above.
++		 */
++		marker_ret = spinand_markbad(nand, &pos);
++		if (marker_ret || !spinand_isbad(nand, &pos))
++			pr_err("cannot confirm restored userdata marker at 0x%llx\n", ofs);
++	}
++	/* Leave the cached bad-block status in place until the next boot. */
++out:
++	mutex_unlock(&spinand->lock);
++	return ret;
++}
++
++/* Page-distinct complementary patterns from the E2631 PR #21 test. */
++static void spinand_userdata_pattern(u8 *buf, unsigned int len, u32 row, bool invert)
++{
++	u32 state = row + 1;
++
++	while (len--) {
++		state ^= state << 13;
++		state ^= state >> 17;
++		state ^= state << 5;
++		*buf++ = invert ? ~state : state;
++	}
++}
++
++static int spinand_test_userdata_pattern(struct spinand_device *spinand, struct nand_pos pos,
++					u8 *expected, u8 *actual, bool invert)
++{
++	struct nand_device *nand = spinand_to_nand(spinand);
++	struct nand_page_io_req req = {
++		.pos = pos,
++		.datalen = nanddev_page_size(nand),
++		.mode = MTD_OPS_PLACE_OOB,
++	};
++	unsigned int pages = nanddev_pages_per_eraseblock(nand);
++	int ret;
++
++	ret = spinand_erase(nand, &pos);
++	if (ret)
++		return ret;
++	req.type = NAND_PAGE_WRITE;
++	req.databuf.out = expected;
++	for (req.pos.page = 0; req.pos.page < pages; req.pos.page++) {
++		spinand_userdata_pattern(expected, req.datalen,
++					 nanddev_pos_to_row(nand, &req.pos), invert);
++		ret = spinand_write_page(spinand, &req);
++		if (ret)
++			return ret;
++	}
++
++	req.type = NAND_PAGE_READ;
++	req.databuf.in = actual;
++	for (req.pos.page = 0; req.pos.page < pages; req.pos.page++) {
++		ret = spinand_read_page(spinand, &req);
++		if (ret < 0)
++			return ret;
++		spinand_userdata_pattern(expected, req.datalen,
++					 nanddev_pos_to_row(nand, &req.pos), invert);
++		if (memcmp(actual, expected, req.datalen))
++			return -EIO;
++	}
++	return 0;
++}
++
++static int spinand_test_blank_userdata_block(struct mtd_info *mtd, loff_t ofs, u32 reserved)
++{
++	struct nand_device *nand = mtd_to_nanddev(mtd);
++	struct spinand_device *spinand = nand_to_spinand(nand);
++	struct nand_pos pos;
++	u8 *buf;
++	int ret = -EPERM;
++
++	if (reserved || !spinand_userdata_block_allowed(mtd, ofs) ||
++	    mtd_check_expert_analysis_mode())
++		return -EOPNOTSUPP;
++
++	buf = kmalloc(2 * mtd->writesize, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	nanddev_offs_to_pos(nand, ofs, &pos);
++	mutex_lock(&spinand->lock);
++	if (nanddev_isreserved(nand, &pos) || nanddev_isbad(nand, &pos) ||
++	    spinand_isbad(nand, &pos))
++		goto out;
++	ret = spinand_recover_check(spinand, pos, true, 0, true);
++	if (ret)
++		goto out;
++	ret = spinand_test_userdata_pattern(spinand, pos, buf, buf + mtd->writesize, false);
++	if (!ret)
++		ret = spinand_test_userdata_pattern(spinand, pos, buf, buf + mtd->writesize, true);
+ 	if (!ret)
+ 		ret = spinand_erase(nand, &pos);
+ 	if (!ret)
+-		ret = spinand_recover_check(spinand, pos, true, 0);
+-	/* Leave the cached bad-block status in place until the next boot. */
++		ret = spinand_recover_check(spinand, pos, true, 0, true);
+ out:
+ 	mutex_unlock(&spinand->lock);
++	kfree(buf);
+ 	return ret;
+ }
+ 
+@@ -1839,6 +1948,7 @@
+ 	mtd->_block_isbad = spinand_mtd_block_isbad;
+ 	mtd->_block_markbad = spinand_mtd_block_markbad;
+ 	mtd->_recover_userdata_block = spinand_recover_userdata_block;
++	mtd->_test_blank_userdata_block = spinand_test_blank_userdata_block;
+ 	mtd->_block_isreserved = spinand_mtd_block_isreserved;
+ 	mtd->_erase = spinand_mtd_erase;
+ 	mtd->_max_bad_blocks = nanddev_mtd_max_bad_blocks;

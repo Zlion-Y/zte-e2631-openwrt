@@ -1,39 +1,99 @@
 #!/bin/sh
-# Bring up the MT7916 outside the boot-critical path.
-#
-# Called by /etc/init.d/e2631-wifi-load (START=95) with a delay, or by hand.
-# Rationale, measured on this board: the stall that used to eat boots always sat
-# inside rc.d (console dies right after "WA Firmware Version", during the
-# firmware DMA window), so keeping the load out of rc.d means a stall can no
-# longer keep ssh from coming up. That is a recovery property, not a cure: on
-# three cold boots of this image a hand-run bind at up=251 hung, at up=336
-# worked, at up=307 hung, so the first download after a power cycle is still
-# roughly one success in three whatever moment it is attempted at.
-#
-# The bind order matters: with drivers_autoprobe restored first, the PCI core
-# grabs the ext-HIF (14c3:790a) itself and the main function then claims it as
-# hif2 -- the dual-HIF configuration that dies on the first client.
+# Load the MT7916 after the calibration data and the wired network are ready.
+# Usage: e2631-wifi-on [delay] [dual|single]
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 DEFER=${1:-25}
+MODE=${2:-dual}
+PCI=/sys/bus/pci
+
 log() { echo "wifi-on: $*" > /dev/kmsg; }
 
-log "waiting ${DEFER}s after boot before touching the card"
+bind() {
+	echo "$2" > "$1/driver_override" || return 1
+	echo "${1##*/}" > "$PCI/drivers/$2/bind"
+}
+
+unbind_aux() {
+	[ ! -L "$main/driver" ] || return 1
+	if [ "$(readlink -f "$aux/driver" 2>/dev/null)" = "$PCI/drivers/mt7915e_hif" ]; then
+		echo "${aux##*/}" > "$PCI/drivers/mt7915e_hif/unbind" || return 1
+	fi
+}
+
+case "$DEFER" in ''|*[!0-9]*) exit 2 ;; esac
+case "$MODE" in dual|single) ;; *) exit 2 ;; esac
+[ ! -e /etc/e2631-wifi-single-hif ] || MODE=single
+log "waiting ${DEFER}s before $MODE HIF"
 sleep "$DEFER"
 
 fw=mediatek/mt7916_eeprom.bin
-[ -e "/lib/firmware/$fw" ] || FIRMWARE=$fw /etc/hotplug.d/firmware/11-mt76-caldata
-[ -e "/lib/firmware/$fw" ] || { log "no caldata staged, giving up"; exit 0; }
+[ -s "/lib/firmware/$fw" ] || FIRMWARE=$fw /etc/hotplug.d/firmware/11-mt76-caldata
+[ -s "/lib/firmware/$fw" ] || { log "no calibration data"; exit 1; }
 
-echo 0 > /sys/bus/pci/drivers_autoprobe
-modprobe mt7915e || log "modprobe failed rc=$?"
-
-# bind the main function while autoprobe is still off
-for d in /sys/bus/pci/devices/*; do
-	[ "$(cat "$d/device" 2>/dev/null)" = "0x7906" ] || continue
-	[ -e "$d/driver" ] && continue
-	log "binding ${d##*/}"
-	echo "${d##*/}" > /sys/bus/pci/drivers/mt7915e/bind
+main=
+aux=
+for d in "$PCI"/devices/*; do
+	[ "$(cat "$d/vendor" 2>/dev/null)" = 0x14c3 ] || continue
+	case "$(cat "$d/device" 2>/dev/null)" in
+		0x7906) [ -z "$main" ] || exit 1; main=$d ;;
+		0x790a) [ -z "$aux" ] || exit 1; aux=$d ;;
+	esac
 done
+[ -n "$main" ] || { log "MT7916 primary PCIe function is missing"; exit 1; }
+[ ! -L "$main/driver" ] || exit 0
+[ -n "$aux" ] || MODE=single
 
-echo 1 > /sys/bus/pci/drivers_autoprobe
-log "done: 7906=$(basename "$(readlink /sys/bus/pci/devices/0000:01:00.0/driver)" 2>/dev/null || echo none) 790a=$(basename "$(readlink /sys/bus/pci/devices/0001:01:00.0/driver)" 2>/dev/null || echo none)"
+main_override=$(cat "$main/driver_override") || exit 1
+aux_override=
+if [ -n "$aux" ]; then
+	aux_override=$(cat "$aux/driver_override") || exit 1
+fi
+restore_override() {
+	[ "$2" != '(null)' ] || set -- "$1" ""
+	echo "$2" > "$1/driver_override"
+}
+restore_overrides() {
+	restore_override "$main" "$main_override"
+	[ -z "$aux" ] || restore_override "$aux" "$aux_override"
+}
+trap restore_overrides EXIT
+trap 'exit 1' HUP INT TERM
+# Stop driver registration and unrelated PCI reprobes from claiming these
+# endpoints before our explicit bind, without blocking other PCI devices.
+# Use one write per sysfs store. BusyBox printf can write the value and
+# newline separately, and a newline by itself clears driver_override.
+echo e2631-wifi-hold > "$main/driver_override" || exit 1
+if [ -n "$aux" ]; then
+	echo e2631-wifi-hold > "$aux/driver_override" || exit 1
+fi
+[ ! -L "$main/driver" ] || exit 0
+
+if [ ! -d /sys/module/mt7915e ]; then
+	if [ "$MODE" = dual ]; then
+		# OpenWrt kmodloader's modprobe resolves dependencies but ignores
+		# trailing parameters. insmod passes the option to the kernel.
+		modprobe -a mt76-connac-lib hwmon || exit 1
+		insmod "/lib/modules/$(uname -r)/mt7915e.ko" e2631_hif2_tx19=1 || exit 1
+	else
+		modprobe mt7915e || exit 1
+	fi
+fi
+
+if [ "$MODE" = dual ] &&
+   [ "$(cat /sys/module/mt7915e/parameters/e2631_hif2_tx19 2>/dev/null)" = Y ]; then
+	log "binding auxiliary ${aux##*/} before primary ${main##*/}"
+	if { [ "$(readlink -f "$aux/driver" 2>/dev/null)" = "$PCI/drivers/mt7915e_hif" ] ||
+	     bind "$aux" mt7915e_hif; } &&
+	   { bind "$main" mt7915e ||
+	     [ "$(readlink -f "$main/driver" 2>/dev/null)" = "$PCI/drivers/mt7915e" ]; }; then
+		log "dual HIF PCIe functions bound"
+		exit 0
+	fi
+	log "dual HIF probe failed; retrying single HIF"
+fi
+
+if [ -n "$aux" ]; then
+	unbind_aux || { log "could not detach auxiliary HIF"; exit 1; }
+fi
+log "single HIF binding ${main##*/}"
+bind "$main" mt7915e

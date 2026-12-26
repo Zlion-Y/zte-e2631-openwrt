@@ -50,6 +50,14 @@ fi
 
 cp -r "$HERE/overlay/." "$TREE/"
 
+# The controller lives in the base target's files/ overlay, which is copied
+# into Linux after quilt runs. Patch that source idempotently.
+SPI_PATCH="$HERE/scripts/patches/spi-zx-pio-fifo-bounds.patch"
+if ! patch -d "$TREE" -p1 -R --dry-run --force --fuzz=0 -i "$SPI_PATCH" >/dev/null 2>&1; then
+	patch -d "$TREE" -p1 --forward --dry-run --batch --fuzz=0 -i "$SPI_PATCH"
+	patch -d "$TREE" -p1 --forward --batch --fuzz=0 -i "$SPI_PATCH"
+fi
+
 # cp -r only adds. A file deleted from overlay/ stays in a tree that was
 # applied before, so it still gets built into the image (that is exactly how
 # two abandoned Dosilicon SPI-NAND patches survived, and how zwzzrl's fork
@@ -96,6 +104,9 @@ if [ -n "$plugins" ]; then
 	echo "$plugins" | while read -r f; do chmod 0755 "$f"; done
 	echo "rpcd plugins made executable: $(echo "$plugins" | wc -l)"
 fi
+
+# rpcd skips world-writable ucode modules. Normalize permissions copied from DrvFs.
+find "$TREE/package" -type f -path '*/root/usr/share/rpcd/ucode/*' -exec chmod 0644 {} +
 
 # /etc/config/* is 0644 in the image; an editor writing 0600 into the repo
 # would ship a config only root can read.
@@ -174,6 +185,12 @@ fi
 # with their own spelling, because the fragment writes CONFIG_VFPv3, not
 # CONFIG_VFPV3.
 CFG="$TREE/target/linux/sanechips/config-6.18"
+for opt in MTD_RAW_NAND MTD_NAND_DENALI MTD_NAND_DENALI_DT; do
+	if ! grep -qx "CONFIG_${opt}=y" "$CFG"; then
+		sed -i -e "/^CONFIG_${opt}=/d" -e "/^# CONFIG_${opt} is not set$/d" "$CFG"
+		printf 'CONFIG_%s=y\n' "$opt" >> "$CFG"
+	fi
+done
 for opt in VFP VFPv3 NEON KERNEL_MODE_NEON ARM_THUMBEE; do
 	if sed -E -n "s|^CONFIG_(${opt})=y\$|# CONFIG_\\1 is not set|Ip" "$CFG" \
 	   | grep -q .; then
@@ -364,6 +381,10 @@ assert_one_line() {	# assert_one_line <label> <added-max> <deleted-max> <path>
 
 assert "image/Makefile includes Makefile.e2631" grep -q 'Makefile.e2631' "$IMG"
 assert "board dts present" test -f "$DTS"
+assert "Denali support is built into the E2631 kernel" grep -qx 'CONFIG_MTD_NAND_DENALI_DT=y' "$CFG"
+assert "SPI FIFO copies only the requested bytes" \
+	grep -Fq 'memcpy(val + off, &readval, count);' \
+	"$TREE/target/linux/sanechips/files/drivers/spi/spi-zx.c"
 assert "base patch creating zte/zx279128s.dtsi present" \
 	bash -c "ls '$TREE'/target/linux/sanechips/patches-6.18/026-* >/dev/null 2>&1"
 assert "CONFIG_CMDLINE_FORCE written into the target config" grep -q '^CONFIG_CMDLINE_FORCE=y' "$CFG"

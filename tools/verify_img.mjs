@@ -453,16 +453,17 @@ warn('cpu enable-method matches the string the compiled platsmp registers',
       // the block-mount machinery the fstab gate runs through.
       ['ubi-utils', 'userdata extroot initialization'],
       ['block-mount', 'the fstab/extroot machinery'],
-      // v1.3: the ZTE mesh controller and its LuCI page (vendored from
-      // cnjn/zte-mesh). A missing kmod-veth means the sandbox cannot attach.
-      ['zte-mesh', 'the sandboxed ZTE multiapd controller'],
-      ['luci-app-zte-mesh', 'the LuCI page for the mesh controller'],
+      ['zmeshd', 'the ZWRT ZMesh controller'],
+      ['zmeshd-ir', 'the ZMesh protocol modules'],
+      ['luci-app-zmesh', 'the ZMesh LuCI pages'],
+      ['zmesh-agent', 'the ZMesh managed node'],
+      ['zmesh-backhaul', 'the ZMesh 802.11s backhaul helper'],
       // v1.3: the board page (slots / online update / switch back to stock)
       ['luci-app-e2631', 'the E2631 board page in LuCI'],
       // v1.4: the WAN port page; /sbin/e2631-wanport itself comes from
       // base-files, so only the front end is a package.
       ['luci-app-e2631-wanport', 'the WAN port selection page in LuCI'],
-      ['kmod-veth', 'the veth pair the mesh sandbox attaches with'],
+      ['kmod-veth', 'virtual Ethernet for isolated diagnostics'],
       // v1.3: https for the online updater; the mtd tool parks/restores the
       // config backup on userdata; without it an update drops settings.
       // (the ustream package carries the mbedtls version in its name)
@@ -474,6 +475,8 @@ warn('cpu enable-method matches the string the compiled platsmp registers',
       ['kmod-mt7916-firmware', 'the firmware MT7916 actually requests'],
     ];
     for (const [p, why] of need) ok(`${p} is installed (${why})`, pkgs.has(p), pkgs.has(p) ? '' : 'not in the manifest');
+    const legacyMesh = [...pkgs].filter((p) => /^(zte-mesh|luci-app-zte-mesh|luci-i18n-zte-mesh-.*)$/.test(p));
+    ok('only ZWRT ZMesh is included', legacyMesh.length === 0, legacyMesh.join(', '));
     // FEATURES on this target still says "usb", and OpenWrt's default package
     // list keys off FEATURES. A USB kmod in the image is the user's hard no:
     // probing a controller that is not populated reboots the SoC.

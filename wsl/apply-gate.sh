@@ -38,7 +38,9 @@ mk_fake() {	# a minimal tree with every piece apply.sh's assertions read
 	rm -rf "$d"
 	mkdir -p "$d/target/linux/sanechips/image" "$d/target/linux/sanechips/dts" \
 		"$d/target/linux/sanechips/patches-6.18" "$d/target/linux/generic" \
-		"$d/package/kernel/mt76" "$d/scripts"
+		"$d/target/linux/sanechips/files/drivers/spi" "$d/package/kernel/mt76" "$d/scripts"
+	cp "$REAL/target/linux/sanechips/files/drivers/spi/spi-zx.c" \
+		"$d/target/linux/sanechips/files/drivers/spi/"
 	printf '%s\n' '$(eval $(call BuildImage))' >"$d/target/linux/sanechips/image/Makefile"
 	cp "$REPO/overlay/target/linux/sanechips/dts/zx279128s-zte-zxhn-e2631.dts" \
 		"$d/target/linux/sanechips/dts/"

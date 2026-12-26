@@ -103,6 +103,8 @@
 /* The two firmware slots, by absolute offset in the whole flash. */
 static const uint32_t slot_start[2] = { 0x00700000, 0x02300000 };
 static const uint32_t slot_span = 0x01C00000;
+static const uint32_t openwrt_header_offset = 0x01500000;
+static const uint32_t openwrt_rootfs_offset = 0x00400000;
 
 /* Partition labels this tool expects in the board device tree. Looking up by
  * name rather than by /sys/.../offset keeps working on kernels that do not
@@ -346,11 +348,16 @@ static const char *userdata_state(struct mtd *m)
 			continue;
 		if (pread(m->fd, buf, bs, slot_ofs(m, ofs)) != (ssize_t)bs)
 			die("cannot read userdata erase block");
-		state = "blank";
-		if (!erased_bytes(buf, bs)) {
-			state = ubi_ec_header(buf) ? "ubi" : "other";
+		if (erased_bytes(buf, bs)) {
+			if (!strcmp(state, "no-good-blocks"))
+				state = "blank";
+			continue;
+		}
+		if (!ubi_ec_header(buf)) {
+			state = "other";
 			break;
 		}
+		state = "ubi";
 	}
 	free(buf);
 	return state;
@@ -719,6 +726,10 @@ static void package_load(struct package *p, const char *path)
 
 	if ((uint64_t)koff + ksz > p->size || (uint64_t)foff + fsz > p->size)
 		errno = EINVAL, die("region outside package");
+	if (fsz >= 4 && !memcmp(p->data + foff, "hsqs", 4) &&
+	    (foff < body_ofs || foff - body_ofs != openwrt_rootfs_offset ||
+	     p->body_len != openwrt_header_offset))
+		errno = EINVAL, die("OpenWrt package conflicts with the E2631 slot geometry");
 	if (crc32(p->data + koff, ksz) != rd32(p->hdr, H_KERNEL_CRC))
 		errno = EINVAL, die("kernel CRC mismatch");
 	if (crc32(p->data + foff, fsz) != rd32(p->hdr, H_FS_CRC))

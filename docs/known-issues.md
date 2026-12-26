@@ -123,12 +123,9 @@ points at something in the repository or at a measurement.
   note: the assumption was architectural since v1.0 (the DTS comment said "OpenWrt is installed into slot 1"); October's 16/16 flashes all wrote slot 1 because the vendor system was always the active one in slot 0 - the precondition broke for the first time on 2026-10-24 after serial churn. As of P0-0 the writers are content-guarded instead of slot-numbered (upgrade in place of the running slot, install requires --replace-other-system to touch another system), and the dts partitions node now carries compatible "zte,zx279128s-slotpart" with the slot geometry the parser reads
 - id: ZTE-MESH-CONTROLLER
   severity: minor
-  status: open
+  status: retired
   surface: mesh
-  symptom: "the ZTE mesh controller (vendored cnjn/zte-mesh: the factory multiapd in a private IPC/network/mount namespace) has never run on THIS board"
-  verified: no - upstream verified it end to end on the SR1010/ZX279133 with real ZTE child routers (Z506); on E2631 only the packaging is verified
-  workaround: "the service ships DISABLED; enabling it pushes the configured Wi-Fi profile to every ZTE child router on br-lan (LuCI: Network -> ZTE Mesh)"
-  note: "adaptations from upstream: @TARGET_sanechips instead of @TARGET_zte, PKGARCH dropped (the ARM32 vendor binary is native on this Cortex-A9; on the ZX279133 it runs under AArch64 compat), config default enabled 0 and SSID E2631 instead of ImmortalWrt. Kernel prereqs already on: CONFIG_SYSVIPC, CONFIG_IPC_NS, NET_SCHED; kmod-veth/kmod-sched-core/ip-full come in as deps. The runtime tarball carries proprietary ZTE binaries (marked nonshared), same redistribution posture as the vendor-materials release"
+  note: RC11 ships ZWRT ZMesh. Existing OpenWrt ZMesh settings are in /etc/config/zmesh.
 - id: FACTORY-SSID-FROM-TAG
   severity: minor
   status: fixed
@@ -451,21 +448,11 @@ reboot starts again from the on-flash markers. The updater skips marked
 padding or tail blocks while preserving the checked payload and fixed
 version-header offsets. A marked required block stops it before erasure.
 
-In v1.9 the 47 MiB userdata partition was adopted by default: at boot the
-activation gate (`/etc/init.d/e2631-userdata`) formats an unformatted volume
-automatically, copies the live internal-overlay configuration onto it, and
-enables the extroot fstab entry - `/overlay` moves to the ~35 MiB volume on
-the boot after that.  Verified: yes (design + the v1.8 on-box format test;
-the migration path reuses the same tar copy).  The safety rules that made
-v1.8 refuse to boot-format are kept as the checks the gate passes to
-`e2631-userdata-init --apply`: partition found by NAME, window >= 0x3f00000
-behind both slots, a formatted volume is never re-formatted.
-
-Opt-out: `uci set e2631.storage.autoadopt='0'; uci commit e2631` restores the
-v1.8 manual flow (`/sbin/e2631-userdata-init --apply` by hand, internal
-jffs2 overlay stays in charge).  Recorded as a behaviour change, not a bug:
-v1.8 deliberately disabled this ("booting can never format anything"), and
-the opt-out is the escape hatch for anyone who relied on it.
+Set `e2631.storage.autoadopt=0` in the internal overlay to opt out of
+automatic adoption. The explicit recovery entry point on current builds is
+`e2631-userdata-init --rebuild`. It retests all userdata blocks offline,
+including blocks with existing markers, and rebuilds the volume only after
+qualification. See [NAND recovery](nand-marker-recovery.md) for the procedure.
 
 ## CALDATA-HOOK-MOUNT-RETRY
 
@@ -477,12 +464,13 @@ mount at its own directory instead of dying.
 
 ## WAN6-RELAY-NOTE
 
-When the upstream router does not delegate a prefix (observed behind a
-vendor E2631 upstream, 2026-10-29 on the ffe line), IPv6 on the LAN needs
-odhcpd relay mode: `dhcp.wan6` master=1 + the three `dhcp.lan` relays +
-`network.wan6.sourcefilter='0'`, then a runtime default route without the
-`from` constraint.  Not shipped enabled: it depends on the ISP/upstream
-behaviour.  Record of the ffe-full line's fix, kept for reference.
+When the upstream assigns a WAN IPv6 address without a delegated prefix,
+the default E2631 configuration now uses odhcpd hybrid mode. With PD,
+odhcpd serves the delegated prefix on LAN. Without PD, it relays RA,
+DHCPv6 and NDP through wan6. The default DHCPv6 uplink uses
+`network.wan6.sourcefilter='0'` so traffic sourced from the relayed
+on-link prefix can use the WAN default route. The first-boot migration
+preserves explicit relay settings and custom source-routing policy.
 
 ## NPU-KERNEL-CONTAMINATION (the 646a35ab brick, corrected attribution)
 

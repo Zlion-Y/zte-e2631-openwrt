@@ -2,7 +2,7 @@
 
 [English](README.en.md) · [固件下载](https://github.com/Zlion-Y/zte-e2631-openwrt/releases/tag/v1.9.1)
 
-中兴巡天 AX3000（ZXHN E2631，ZX279128S）的 OpenWrt 移植。v1.9.1 是迁移预发布，候选镜像已在 FORESEE F35SQA001G 批次实测。刷机前请核对机型和 [SPI-NAND 批次](docs/known-issues.md#spi-nand-part-coverage)。
+中兴巡天 AX3000（ZXHN E2631，ZX279128S）的 OpenWrt 移植。v1.9.1 是迁移预发布，候选镜像已在 FORESEE F35SQA001G 批次实测。开发分支的识别范围与待测项见 [原厂 128 MiB SPI-NAND 覆盖表](docs/nand-128m-coverage.md)。
 
 > [!WARNING]
 > **刷机风险**：刷机可能导致设备无法启动、配置或数据丢失，并可能需要通过串口恢复。不同硬件和闪存批次的表现可能不同。
@@ -15,7 +15,7 @@
 |---|---|
 | CPU | 中兴 ZX279128S，双核 Cortex-A9 @ 1 GHz |
 | 无线芯片 | MediaTek MT7916AN + MT7976DN，双频 Wi-Fi 6 |
-| ROM | 128 MiB SPI-NAND |
+| ROM | 项目当前适配 128 MiB SPI-NAND。公开拆机记录另有 [128 MiB 并行 NAND 批次](docs/nand-parallel-coverage.md)。 |
 | RAM | 256 MiB DDR |
 
 ## 适配状态
@@ -25,7 +25,7 @@
 | 有线 IPv4 / IPv6 | ✅ 转发正常 | 1 个千兆 WAN 口、3 个千兆 LAN 口。IPv4 支持 PPE 硬件卸载，IPv6 由 CPU 转发。 |
 | 无线硬件加速 | ⚠️ 部分卸载 | 默认 2.4 GHz HE40、5 GHz HE80。PPE/IDM 加速符合条件的 IPv4 流量，5 GHz 路由转发实测约 880–890 Mbps。[无线实测](docs/wifi-accel.md) |
 | CPU 转发 | ✅ 可用 | IPv6 和无线 TCP 上传数据走 CPU。纯 CPU 转发仍可跑满千兆。 |
-| 双槽与扩展存储 | ✅ 已实测 | 两个 28 MiB 固件槽可切换。47 MiB `userdata` 完成初始化并启用 extroot 后，下次重启挂载为 UBIFS `/overlay`。 |
+| 双槽与扩展存储 | ✅ 已实测 | 两个 28 MiB 固件槽可切换。RC4 默认在新装首启初始化并挂载 47 MiB `userdata`，失败时使用内置 overlay。首启自动挂载目前完成离线验证。 |
 
 ## 刷入与回退
 

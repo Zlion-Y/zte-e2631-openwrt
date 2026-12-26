@@ -1,6 +1,5 @@
 #!/bin/sh
-# rpcd backend for the E2631 board page, speaking the rpcd shell protocol
-# (see luci.zte-mesh for the reference implementation):
+# rpcd backend for the E2631 board page, speaking the rpcd shell protocol.
 #
 #   ubus call e2631 list   -> this script with $1="list": print the method table
 #   ubus call e2631 <m>    -> $1="call" $2=<m>: print the JSON response

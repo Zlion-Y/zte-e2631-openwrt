@@ -17,7 +17,7 @@ define Device/zte_zxhn-e2631
   DEVICE_DTS := zx279128s-zte-zxhn-e2631
   DEVICE_DTS_DIR := $(TOPDIR)/target/linux/sanechips/dts
   # The package pads the kernel region so the rootfs starts at slot +0x400000
-  # and pads the rootfs so the version header block lands on +0x1400000, which
+  # and pads the rootfs so the version header block lands on +0x1500000, which
   # is where the board DTS says both are. +0x400000 is forced by cspboot, which
   # finds the rootfs at slot + ceil(declared kernel size / 128k); the cap below
   # is the marker (32 B) plus the kernel, so an oversized kernel fails here
@@ -37,16 +37,13 @@ define Device/zte_zxhn-e2631
   # firewall flow offloading; with it the driver's PPE path
   # (zx279128s-ppe.c) forwards established flows without the CPU.  ubi-utils
   # + block-mount carry the userdata extroot tooling.
-  # zte-mesh + luci-app-zte-mesh (vendored from cnjn/zte-mesh): the ZTE
-  # multiapd controller in a sandbox, so factory-firmware ZTE child routers
-  # can mesh off this box. The ARM32 vendor binary runs natively on this
-  # Cortex-A9; the service ships DISABLED (see the package's config).
+  # The ZWRT ZMesh controller, agent and Wi-Fi backhaul ship disabled.
   # Argon (v1.0..v1.2's default theme) is VENDORED at
   # overlay/package/luci/luci-theme-argon since v1.3: same theme, but no
   # GitHub clone at apply time. Bootstrap stays in the list as the fallback.
   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware e2631-fwslot \
 	kmod-nft-offload ubi-utils block-mount \
-	zte-mesh luci-app-zte-mesh \
+	zmeshd luci-app-zmesh zmesh-agent zmesh-backhaul \
 	luci-app-e2631 \
 	libustream-mbedtls \
 	luci luci-i18n-base-zh-cn luci-proto-ppp luci-app-ttyd ttyd \
@@ -74,5 +71,5 @@ define Build/e2631-factory
 	node $(TOPDIR)/tools/e2631-mkfactory.mjs pack \
 		--template $(E2631_VENDOR_TEMPLATE) \
 		--kernel $(IMAGE_KERNEL) --rootfs $(IMAGE_ROOTFS) \
-		--rootfs-at 0x400000 --header-at 0x1400000 --out $@
+		--rootfs-at 0x400000 --header-at 0x1500000 --out $@
 endef

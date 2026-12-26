@@ -1,0 +1,44 @@
+#!/bin/sh
+
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = 'zte,zxhn-e2631' ] || exit 0
+[ "$(uci -q get network.wan6.proto)" = 'dhcpv6' ] || exit 0
+[ "$(uci -q get dhcp.lan.interface)" = 'lan' ] || exit 0
+[ "$(uci -q get dhcp.lan.ignore)" != '1' ] || exit 0
+[ "$(uci -q get dhcp.lan.ra)" = 'server' ] || exit 0
+[ "$(uci -q get dhcp.lan.dhcpv6)" = 'server' ] || exit 0
+[ -z "$(uci -q get dhcp.wan6)" ] || exit 0
+[ -z "$(uci -q get network.wan6.ip6table)" ] || exit 0
+
+case "$(uci -q get dhcp.lan.ndp)" in
+    ''|disabled) ;;
+    *) exit 0 ;;
+esac
+if uci -q show dhcp | grep -Eq "\.master='(1|on|true|yes)'$"; then
+    exit 0
+fi
+
+case "$(uci -q get network.wan6.sourcefilter)" in
+    '')
+        # Relay clients use the upstream on-link prefix. A default route
+        # limited to the router's own source address cannot forward them.
+        uci -q set 'network.wan6.sourcefilter=0' || exit 1
+        uci -q commit network || exit 1
+        ;;
+    0) ;;
+    *) exit 0 ;;
+esac
+
+# odhcpd serves a delegated prefix on LAN, or relays RA, DHCPv6 and NDP
+# through wan6 when the upstream has no delegated prefix.
+uci -q batch <<'EOF'
+set dhcp.wan6=dhcp
+set dhcp.wan6.interface='wan6'
+set dhcp.wan6.master='1'
+set dhcp.wan6.ra='hybrid'
+set dhcp.wan6.dhcpv6='hybrid'
+set dhcp.wan6.ndp='hybrid'
+set dhcp.lan.ra='hybrid'
+set dhcp.lan.dhcpv6='hybrid'
+set dhcp.lan.ndp='hybrid'
+commit dhcp
+EOF

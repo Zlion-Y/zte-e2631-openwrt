@@ -98,20 +98,18 @@ return view.extend({
 
 			rows.push(E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td' }, [ E('strong', {}, p.label) ]),
-				E('td', { 'class': 'td' }, [
+				E('td', { 'class': 'td e2631-port-role' }, [
 					p.role === 'wan' ? badge(_('WAN'), 'success') : badge(_('LAN'))
 				]),
 				E('td', { 'class': 'td' }, linkText(p)),
 				E('td', { 'class': 'td' }, p.master ? p.master : E('em', _('not in a bridge'))),
-				E('td', { 'class': 'td' }, E('code', {}, p.mac || '-')),
+				E('td', { 'class': 'td e2631-port-mac' }, E('code', {}, p.mac || '-')),
 				E('td', { 'class': 'td cbi-section-actions' }, action)
 			]));
 		});
 
 		dom.content(node, [
-			E('table', { 'class': 'table' }, rows),
-			E('p', { 'class': 'cbi-section-descr' },
-				_('LAN and WAN are roles here, not hardware: the WAN port is whichever port the WAN interface is bound to and which is out of the LAN bridge. Nothing is detected or switched automatically — a port becomes the WAN only when you say so. The WAN MAC stays the same across a port change, so the uplink lease and the IPv6 identity of this router survive it.'))
+			E('table', { 'class': 'table e2631-port-table' }, rows)
 		]);
 	},
 
@@ -150,8 +148,7 @@ return view.extend({
 			});
 		}, 5);
 
-		var m = new form.Map('e2631_ports', _('WAN port'),
-			_('Any of the four wired ports can carry the uplink. This is the same feature the factory calls "WAN/LAN adaptive", implemented without touching the switch: a port is a WAN port when the WAN interface is bound to it and it is out of the LAN bridge. The default is the factory layout — the "wan" port is the WAN, LAN1..3 are the switch.'));
+		var m = new form.Map('e2631_ports', _('WAN port'));
 
 		var s2 = m.section(form.NamedSection, 'global', 'ports');
 		s2.addremove = false;
@@ -162,34 +159,13 @@ return view.extend({
 		o.rmempty = false;
 		o.description = _('Off: the router keeps its current layout and the buttons on this page are disabled.');
 
-		o = s2.option(form.ListValue, 'manual_port', _('WAN port'));
-		(s.ports || []).forEach(function(p) {
-			o.value(p.name, p.label);
-		});
-		o.default = 'wan';
-		o.rmempty = false;
-		o.description = _('The port that should carry the uplink. Saving applies it: the port leaves the LAN bridge, the WAN interface is bound to it, and the other three ports join the bridge. The uplink drops for a few seconds while that happens.');
-
 		return m.render().then(function(formNode) {
 			var head = E('div', { 'class': 'cbi-section' }, [
 				E('h3', _('Current state')), statusBox
 			]);
 			var ports = E('div', { 'class': 'cbi-section' }, [ E('h3', _('Ports')), portsBox ]);
-			return E([ head, ports, formNode ]);
-		});
-	},
-
-	/* Saving the form only writes uci; the port move is a service action, so run
-	 * it right after the save and let it report through the status poll. */
-	handleSaveApply: function(ev, mode) {
-		return this.handleSave(ev).then(function() {
-			return callStatus();
-		}).then(function(res) {
-			var port = res && res.manual_port ? res.manual_port : null;
-			if (port)
-				return callSetPort(port);
-		}).then(function() {
-			ui.changes.apply(mode == '0');
+			return E([ E('link', { rel: 'stylesheet', href: L.resource('e2631-wanport.css') }),
+				head, ports, formNode ]);
 		});
 	}
 });

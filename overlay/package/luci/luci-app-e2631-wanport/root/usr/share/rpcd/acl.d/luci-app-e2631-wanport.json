@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"e2631-wanport": [ "set_port", "redetect", "reload" ]
+				"e2631-wanport": [ "set_port" ]
 			},
 			"uci": [ "e2631_ports" ]
 		}

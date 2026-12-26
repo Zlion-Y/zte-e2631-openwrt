@@ -10,11 +10,11 @@ config global
 # an unformatted UBI volume read-write would silently auto-format it
 # (UBIFS create_default_filesystem on first mount), so the activation gate in
 # /etc/init.d/e2631-userdata flips this to 1 only after the volume was seen
-# to carry a real UBIFS superblock.  Until then the router runs on the
-# internal jffs2 overlay. Preinit checks this setting before attaching UBI.
+# to carry a real UBIFS superblock. On a fresh install preinit can supply a
+# temporary enabled fstab to fstools after verifying the userdata volume.
 config mount 'e2631_extroot'
 	option device '/dev/ubi0_0'
 	option target '/overlay'
 	option fstype 'ubifs'
-	option options 'rw'
+	option options 'rw,chk_data_crc'
 	option enabled '0'

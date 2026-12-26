@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/dts-v1/;
+
+#include "zx279128s.dtsi"
+
+/ {
+	model = "ZTE ZXHN E2631 Denali RAM diagnostic";
+	compatible = "zte,zxhn-e2631", "zte,zx279128s";
+
+	aliases {
+		serial0 = &serial0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x40000000 0x10000000>;
+	};
+};
+
+&{/soc} {
+	denali-probe@d80000 {
+		compatible = "zte,zx279128s-denali-probe";
+		reg = <0x00d80000 0x20>, <0x00d00000 0x800>,
+		      <0x94000040 0x04>, <0x94200008 0x04>;
+		reg-names = "nand_data", "denali_reg", "boot-select", "pinmux";
+	};
+};
+
+&serial0 {
+	status = "okay";
+};

@@ -10,3 +10,18 @@ target/linux/sanechips/files/arch/arm/mach-zte/zx279128s-slotfix.c
 target/linux/sanechips/patches-6.18/032-ARM-zte-Add-the-ZX279128S-slot-fixup-to-the-mach-objects.patch
 # P1-6 rename: 63_e2631_wan_ssh -> 63_e2631_wan_access (now also opens 80/443)
 target/linux/sanechips/base-files/etc/uci-defaults/63_e2631_wan_ssh
+# RC2 exposed Denali through a separate RAM-only profile. RC3 selects
+# the controller from the unified E2631 device tree.
+target/linux/sanechips/dts/zx279128s-zte-zxhn-e2631-denali-test.dts
+# RC11 uses ZWRT ZMesh in place of the legacy controller.
+package/network/zte-mesh/zte-mesh-runtime.tar.gz
+package/network/zte-mesh/files/zte-mesh.init
+package/network/zte-mesh/files/zte-mesh.config
+package/network/zte-mesh/files/luci.zte-mesh
+package/network/zte-mesh/files/attach
+package/network/zte-mesh/Makefile
+package/luci/luci-app-zte-mesh/root/usr/share/rpcd/acl.d/luci-app-zte-mesh.json
+package/luci/luci-app-zte-mesh/root/usr/share/luci/menu.d/luci-app-zte-mesh.json
+package/luci/luci-app-zte-mesh/po/zh_Hans/zte-mesh.po
+package/luci/luci-app-zte-mesh/htdocs/luci-static/resources/view/network/zte-mesh.js
+package/luci/luci-app-zte-mesh/Makefile

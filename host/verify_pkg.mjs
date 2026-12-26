@@ -87,11 +87,11 @@ ok('uImage os=Linux arch=arm type=kernel comp=none', ui[28] === 5 && ui[29] === 
   `os=${ui[28]} arch=${ui[29]} type=${ui[30]} comp=${ui[31]}`);
 ok('load == entry == 0x40008000 (what both vendor slots use)', ihLoad === 0x40008000 && ihEp === 0x40008000, `${hx(ihLoad)} / ${hx(ihEp)}`);
 {
-  const rest = Buffer.concat([ui.subarray(0, 4), ui.subarray(8, 64)]);
-  // The official 8B8 image does not carry a standard ih_hcrc either, and it boots,
-  // so cspboot clearly does not police it - keep this as a note, not a gate.
-  warn('uImage header CRC (ih_hcrc) matches the standard algorithm', ihHcrc === crc(rest),
-    `stored ${hx(ihHcrc)} std-crc ${hx(crc(rest))} - vendor images differ too`);
+  const header = Buffer.from(ui);
+  header.writeUInt32BE(0, 4);
+  const expected = crc(header);
+  warn('uImage header CRC (ih_hcrc) matches the standard algorithm', ihHcrc === expected,
+    `stored ${hx(ihHcrc)} expected ${hx(expected)}`);
 }
 const img = b.subarray(kOff + 64, kOff + 64 + ihSize);
 ok('uImage data CRC (ih_dcrc) self-checks', ihDcrc === crc(img), `${hx(ihDcrc)} vs ${hx(crc(img))}`);

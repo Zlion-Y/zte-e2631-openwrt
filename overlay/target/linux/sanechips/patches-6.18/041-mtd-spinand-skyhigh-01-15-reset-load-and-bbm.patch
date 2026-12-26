@@ -1,0 +1,98 @@
+Subject: [PATCH] mtd: spinand: fix S35ML01G301 page loads and bad-block reads
+
+Adapt stevenlinux's PR #16 and the E2631 PR #21 to the 01:15 ID. Require
+one complete PROGRAM LOAD so that a second cache reset cannot discard bytes.
+Check the first, second and last page markers per SkyHigh document 002-19205
+section 8.2. Keep the historical two-byte check on the first page.
+
+Link: https://github.com/Zlion-Y/zte-e2631-openwrt/pull/16
+Link: https://github.com/Zlion-Y/zte-e2631-openwrt/pull/21
+---
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -419,6 +419,8 @@
+ #define SPINAND_HAS_PROG_PLANE_SELECT_BIT		BIT(2)
+ #define SPINAND_HAS_READ_PLANE_SELECT_BIT		BIT(3)
+ #define SPINAND_NO_RAW_ACCESS				BIT(4)
++#define SPINAND_FULL_PAGE_LOAD			BIT(5)
++#define SPINAND_BBM_FIRST_SECOND_LAST		BIT(6)
+ 
+ /**
+  * struct spinand_ondie_ecc_conf - private SPI-NAND on-die ECC engine structure
+--- a/drivers/mtd/nand/spi/skyhigh.c
++++ b/drivers/mtd/nand/spi/skyhigh.c
+@@ -87,8 +87,9 @@
+ 		     NAND_ECCREQ(6, 32),
+ 		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
+ 					      &write_cache_variants,
+-					      &update_cache_variants),
+-		     SPINAND_NO_RAW_ACCESS,
++					      &write_cache_variants),
++		     SPINAND_NO_RAW_ACCESS | SPINAND_FULL_PAGE_LOAD |
++		     SPINAND_BBM_FIRST_SECOND_LAST,
+ 		     SPINAND_ECCINFO(&skyhigh_spinand_ooblayout,
+ 				     skyhigh_spinand_ecc_get_status)),
+ 	SPINAND_INFO("S35ML01G300",
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -507,6 +507,10 @@
+ 		if (!ret || ret > nbytes)
+ 			return -EIO;
+ 
++		/* Another reset load would discard the first fragment. */
++		if (ret < nbytes && spinand->flags & SPINAND_FULL_PAGE_LOAD)
++			return -EIO;
++
+ 		nbytes -= ret;
+ 		column += ret;
+ 		buf += ret;
+@@ -969,6 +973,36 @@
+ 	return ret;
+ }
+ 
++/* G3 exposes the marker with on-die ECC enabled. Retry transport errors
++ * once. A persistent read failure must never make the block look erasable.
++ */
++static bool spinand_g3_isbad(struct spinand_device *spinand,
++			    struct nand_page_io_req *req)
++{
++	struct nand_device *nand = spinand_to_nand(spinand);
++	const unsigned int pages[] = { 0, 1, nanddev_pages_per_eraseblock(nand) - 1 };
++	u8 *marker = req->oobbuf.in;
++	unsigned int i;
++	int ret;
++
++	req->mode = MTD_OPS_PLACE_OOB;
++	for (i = 0; i < ARRAY_SIZE(pages); i++) {
++		req->pos.page = pages[i];
++		req->ooblen = i == 0 ? 2 : 1;
++		memset(marker, 0xff, req->ooblen);
++		ret = spinand_read_page(spinand, req);
++		if (ret < 0 && ret != -EBADMSG) {
++			memset(marker, 0xff, req->ooblen);
++			ret = spinand_read_page(spinand, req);
++		}
++		if (ret < 0 && ret != -EBADMSG)
++			return true;
++		if (memchr_inv(marker, 0xff, req->ooblen))
++			return true;
++	}
++	return false;
++}
++
+ static bool spinand_isbad(struct nand_device *nand, const struct nand_pos *pos)
+ {
+ 	struct spinand_device *spinand = nand_to_spinand(nand);
+@@ -982,7 +1016,11 @@
+ 	};
+ 	int ret;
+ 
+-	spinand_select_target(spinand, pos->target);
++	ret = spinand_select_target(spinand, pos->target);
++	if (ret)
++		return true;
++	if (spinand->flags & SPINAND_BBM_FIRST_SECOND_LAST)
++		return spinand_g3_isbad(spinand, &req);
+ 
+ 	ret = spinand_read_page(spinand, &req);
+ 	if (ret == -EOPNOTSUPP) {

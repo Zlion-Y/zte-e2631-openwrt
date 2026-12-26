@@ -1,0 +1,76 @@
+Subject: [PATCH] spi: zx: keep PIO FIFO copies within the transfer buffer
+
+Use local words for unaligned buffers and copy only the requested tail.
+The controller still sees complete FIFO words and the original byte count.
+---
+--- a/target/linux/sanechips/files/drivers/spi/spi-zx.c
++++ b/target/linux/sanechips/files/drivers/spi/spi-zx.c
+@@ -205,25 +205,26 @@
+ static int zx_qspi_read_fifo(struct zx_qspi *qspi, u32 len, u8 *val)
+ {
+ 	struct device *dev = &qspi->ctrl->dev;
+-	u32 *p = (uint32_t *)val;
+ 	u32 fifo, readval;
+-	u32 cnt = 0;
++	u32 cnt = 0, words = DIV_ROUND_UP(len, sizeof(u32));
+ 	int ret;
+ 
+-	len = ALIGN(len, 4) >> 2;
+-	while (cnt < len) {
++	while (cnt < words) {
+ 		ret = readl_relaxed_poll_timeout_atomic(qspi->io_base + ZX_QSPI_SW_REG,
+ 							 fifo, fifo & ZX_QSPI_RX_FIFO_CNT_MASK, 1,
+ 							 30000);
+ 		if (ret) {
+ 			dev_err(dev, "fifo timeout (len:%d stat:%#x)\n",
+-				len << 2, fifo);
++				len, fifo);
+ 			return ret;
+ 		}
+-		fifo = min((fifo & ZX_QSPI_RX_FIFO_CNT_MASK) >> 8, len - cnt);
++		fifo = min((fifo & ZX_QSPI_RX_FIFO_CNT_MASK) >> 8, words - cnt);
+ 		while (fifo) {
++			u32 off = cnt++ * sizeof(u32);
++			u32 count = min_t(u32, sizeof(u32), len - off);
++
+ 			readval = readl_relaxed(qspi->io_base + ZX_QSPI_DATA_REG);
+-			p[cnt++] = readval;
++			memcpy(val + off, &readval, count);
+ 			fifo--;
+ 		}
+ 	}
+@@ -234,24 +235,27 @@
+ static int zx_qspi_write_fifo(struct zx_qspi *qspi, u32 len, u8 *val)
+ {
+ 	struct device *dev = &qspi->ctrl->dev;
+-	u32 *p = (uint32_t *)val;
+-	u32 cnt = 0;
++	u32 cnt = 0, words = DIV_ROUND_UP(len, sizeof(u32));
+ 	u32 fifo;
+ 	int ret;
+ 
+-	len = ALIGN(len, 4) >> 2;
+-	while (cnt < len) {
++	while (cnt < words) {
+ 		ret = readl_relaxed_poll_timeout_atomic(qspi->io_base + ZX_QSPI_SW_REG,
+ 							 fifo, fifo & ZX_QSPI_TX_FIFO_CNT_MASK, 1,
+ 							 30000);
+ 		if (ret) {
+ 			dev_err(dev, "fifo timeout (len:%d stat:%#x)\n",
+-				len << 2, fifo);
++				len, fifo);
+ 			return ret;
+ 		}
+-		fifo = min((fifo & ZX_QSPI_TX_FIFO_CNT_MASK) >> 16, len - cnt);
++		fifo = min((fifo & ZX_QSPI_TX_FIFO_CNT_MASK) >> 16, words - cnt);
+ 		while (fifo) {
+-			writel_relaxed(p[cnt++], qspi->io_base + ZX_QSPI_DATA_REG);
++			u32 off = cnt++ * sizeof(u32);
++			u32 count = min_t(u32, sizeof(u32), len - off);
++			u32 word = U32_MAX;
++
++			memcpy(&word, val + off, count);
++			writel_relaxed(word, qspi->io_base + ZX_QSPI_DATA_REG);
+ 			fifo--;
+ 		}
+ 	}

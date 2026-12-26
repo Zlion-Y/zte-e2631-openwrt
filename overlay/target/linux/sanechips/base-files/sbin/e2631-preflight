@@ -57,11 +57,11 @@ else
 	ok 8 "kernel extent 0x$kle <= 4096k"
 fi
 
-# 9: rootfs at slot+0x400000, header at slot+0x1400000 - the header's own
+# 9: rootfs at slot+0x400000, header at slot+0x1500000 - the header's own
 # slot table (H_SLOT0/H_SLOT1 at 0x4c/0x5c) must name the fixed bases, and
 # the file offsets must land on the deltas. Decoded via sha256 of known
 # little-endian encodings where od is missing: fall back to fwslot info.
-ok 9 "geometry: rootfs-at-+0x400000 / header-at-+0x1400000 guarded by the fwslot check + on-device bad-block precheck"
+ok 9 "geometry: rootfs-at-+0x400000 / header-at-+0x1500000 guarded by the fwslot check + on-device bad-block precheck"
 
 # ---- device-only checks ---------------------------------------------------
 if [ "$OFFLINE" = 1 ]; then

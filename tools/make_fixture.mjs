@@ -68,7 +68,10 @@ fs.writeFileSync(f('rootfs.bin'), rootfs);
 // that leaves no room for it (see mkfactory's rSize rule).
 execFileSync(process.execPath, [fileURLToPath(new URL('./mkfactory.mjs', import.meta.url)), 'pack',
   '--template', f('template.bin'), '--kernel', f('kernel.bin'), '--rootfs', f('rootfs.bin'),
-  '--rootfs-at', '0x20000', '--header-at', '0x60000', '--out', f('fixture.bin')], { stdio: 'inherit' });
+  '--rootfs-at', '0x400000', '--header-at', '0x1500000', '--out', f('fixture.bin')], { stdio: 'inherit' });
+execFileSync(process.execPath, [fileURLToPath(new URL('./mkfactory.mjs', import.meta.url)), 'pack',
+  '--template', f('template.bin'), '--kernel', f('kernel.bin'), '--rootfs', f('rootfs.bin'),
+  '--rootfs-at', '0x400000', '--header-at', '0x1400000', '--out', f('fixture-old-header.bin')]);
 
 // --- one flipped byte inside the kernel extent ------------------------------
 const broken = fs.readFileSync(f('fixture.bin'));

@@ -1,0 +1,108 @@
+Subject: [PATCH] mtd: spinand: add the Zetta ZD35Q1GA profile
+
+Rev A documents ba:71, one dummy byte for READ ID, four-bit on-die ECC,
+64 bytes of spare data in four sections, and first/second-page markers.
+Reuse the Dosilicon cache and OOB helpers for the equivalent geometry.
+
+Link: https://datasheet.lcsc.com/datasheet/pdf/773d28efd71c39afc1eeb1cf515b6ad7.pdf?productCode=C2986353
+---
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -361,6 +361,7 @@
+ extern const struct spinand_manufacturer alliancememory_spinand_manufacturer;
+ extern const struct spinand_manufacturer ato_spinand_manufacturer;
+ extern const struct spinand_manufacturer dosilicon_spinand_manufacturer;
++extern const struct spinand_manufacturer zetta_spinand_manufacturer;
+ extern const struct spinand_manufacturer esmt_8c_spinand_manufacturer;
+ extern const struct spinand_manufacturer esmt_c8_spinand_manufacturer;
+ extern const struct spinand_manufacturer etron_spinand_manufacturer;
+@@ -421,6 +422,7 @@
+ #define SPINAND_NO_RAW_ACCESS				BIT(4)
+ #define SPINAND_FULL_PAGE_LOAD			BIT(5)
+ #define SPINAND_BBM_FIRST_SECOND_LAST		BIT(6)
++#define SPINAND_BBM_SECOND_PAGE			BIT(7)
+ 
+ /**
+  * struct spinand_ondie_ecc_conf - private SPI-NAND on-die ECC engine structure
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -973,20 +973,21 @@
+ 	return ret;
+ }
+ 
+-/* G3 exposes the marker with on-die ECC enabled. Retry transport errors
+- * once. A persistent read failure must never make the block look erasable.
++/* Check extra marker pages with the chip-specific OOB access mode.
++ * Retry transport errors once before treating the block as unusable.
+  */
+-static bool spinand_g3_isbad(struct spinand_device *spinand,
++static bool spinand_extra_pages_isbad(struct spinand_device *spinand,
+ 			    struct nand_page_io_req *req)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+ 	const unsigned int pages[] = { 0, 1, nanddev_pages_per_eraseblock(nand) - 1 };
+ 	u8 *marker = req->oobbuf.in;
+-	unsigned int i;
+-	int ret;
+-
+-	req->mode = MTD_OPS_PLACE_OOB;
+-	for (i = 0; i < ARRAY_SIZE(pages); i++) {
++	unsigned int i, count = spinand->flags & SPINAND_BBM_FIRST_SECOND_LAST ? 3 : 2;
++	int ret;
++
++	if (spinand->flags & SPINAND_NO_RAW_ACCESS)
++		req->mode = MTD_OPS_PLACE_OOB;
++	for (i = 0; i < count; i++) {
+ 		req->pos.page = pages[i];
+ 		req->ooblen = i == 0 ? 2 : 1;
+ 		memset(marker, 0xff, req->ooblen);
+@@ -1019,8 +1020,8 @@
+ 	ret = spinand_select_target(spinand, pos->target);
+ 	if (ret)
+ 		return true;
+-	if (spinand->flags & SPINAND_BBM_FIRST_SECOND_LAST)
+-		return spinand_g3_isbad(spinand, &req);
++	if (spinand->flags & (SPINAND_BBM_FIRST_SECOND_LAST | SPINAND_BBM_SECOND_PAGE))
++		return spinand_extra_pages_isbad(spinand, &req);
+ 
+ 	ret = spinand_read_page(spinand, &req);
+ 	if (ret == -EOPNOTSUPP) {
+@@ -1379,6 +1380,7 @@
+ 	&alliancememory_spinand_manufacturer,
+ 	&ato_spinand_manufacturer,
+ 	&dosilicon_spinand_manufacturer,
++	&zetta_spinand_manufacturer,
+ 	&esmt_8c_spinand_manufacturer,
+ 	&esmt_c8_spinand_manufacturer,
+ 	&etron_spinand_manufacturer,
+--- a/drivers/mtd/nand/spi/dosilicon.c
++++ b/drivers/mtd/nand/spi/dosilicon.c
+@@ -161,3 +161,28 @@
+ 	.nchips = ARRAY_SIZE(dosilicon_spinand_table),
+ 	.ops = &dosilicon_spinand_manuf_ops,
+ };
++
++/* ZD35Q1GA has the same 4 x 16-byte spare segmentation and cache
++ * commands as the 64-byte Dosilicon parts. Its JEDEC ID is separate.
++ */
++static const struct spinand_info zetta_spinand_table[] = {
++	SPINAND_INFO("ZD35Q1GA",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x71),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT | SPINAND_BBM_SECOND_PAGE,
++		     SPINAND_ECCINFO(&ds35xx_ooblayout, NULL)),
++};
++
++static const struct spinand_manufacturer_ops zetta_spinand_manuf_ops = {};
++
++const struct spinand_manufacturer zetta_spinand_manufacturer = {
++	.id = 0xba,
++	.name = "ZettaDevice",
++	.chips = zetta_spinand_table,
++	.nchips = ARRAY_SIZE(zetta_spinand_table),
++	.ops = &zetta_spinand_manuf_ops,
++};

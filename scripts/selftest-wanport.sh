@@ -306,6 +306,8 @@ roles = { p["name"]: p["role"] for p in d["ports"] }
 assert roles["wan"] == "wan" and roles["lan1"] == "lan", roles
 labels = { p["name"]: p["label"] for p in d["ports"] }
 assert labels["lan1"] == "LAN1" and labels["wan"] == "WAN", labels
+masters = { p["name"]: p["master"] for p in d["ports"] }
+assert masters["wan"] == "" and masters["lan1"] == "br-lan", masters
 ' 2>>"$TMP/syslog" || fail "status 返回的不是预期 JSON：$out"
 
 	# 未知端口必须被拒，而且不能把服务拉起来

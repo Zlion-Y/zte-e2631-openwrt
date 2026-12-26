@@ -3,7 +3,7 @@
 # found and what it would do; never writes, formats or mounts anything.
 # The actual decisions live elsewhere:
 #   /sbin/e2631-userdata-init              (writes, guarded, explicit)
-#   /etc/init.d/e2631-userdata             (activation gate, automatic)
+#   /etc/init.d/e2631-userdata activate    (verify and enable attached userdata)
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -15,15 +15,15 @@ case "$st" in
 		echo "PLAN: no userdata partition on this flash layout; extroot unavailable"
 		;;
 	NO_UBI_ATTACHED)
-		echo "PLAN: partition exists, no UBI attached. Preinit attaches it only when extroot is enabled in the internal fstab. Use /sbin/e2631-userdata-init --plan to inspect initialization."
+		echo "PLAN: partition exists, no UBI attached. The boot logs show any automatic setup failure. Use /sbin/e2631-userdata-init --plan to inspect the partition."
 		;;
 	UBI_ATTACHED_NO_USERDATA_VOLUME)
-		echo "PLAN: UBI attached but no volume - run /sbin/e2631-userdata-init"
+		echo "PLAN: UBI attached but no volume - inspect it offline before initializing"
 		;;
 	VOLUME:*)
-		echo "PLAN: volume has no UBIFS superblock - run /sbin/e2631-userdata-init to format it (all current content will be erased)"
+		echo "PLAN: volume has no UBIFS superblock - back up accessible data and evaluate an offline rebuild"
 		;;
 	READY:*)
-		echo "PLAN: formatted volume present - /etc/init.d/e2631-userdata enables the extroot fstab entry; /overlay moves to it on the next boot"
+		echo "PLAN: formatted volume present - /etc/init.d/e2631-userdata activate verifies it and enables extroot for the next boot"
 		;;
 esac

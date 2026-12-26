@@ -6,6 +6,14 @@ stations to the CPU without the switch, the gmac DMA, routing or netfilter
 touching them. It is always built (it is a no-op until the DTS carries an
 "idm" node and a bridge offloads a station's flow).
 
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -18,4 +18,5 @@
+ 	depends on BRIDGE=y || BRIDGE=n
+ 	select NET_SWITCHDEV
++	select PAGE_POOL
+ 	select PHYLINK
+ 	help
 --- a/drivers/net/ethernet/zte/Makefile
 +++ b/drivers/net/ethernet/zte/Makefile
 @@ -1,4 +1,5 @@

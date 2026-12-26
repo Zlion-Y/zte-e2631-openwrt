@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# A new phy (10-wifi-detect has put it into board.json): radio settings of this
+# unit that waited to know its channels and modes
+[ "$ACTION" = "add" ] || exit 0
+[ -e /var/run/zmesh/local_wifi_wait ] || exit 0
+/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1
+exit 0

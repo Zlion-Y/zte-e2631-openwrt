@@ -16,8 +16,9 @@
 #
 # Heads-up, measured on this board: a client ASSOCIATING has been hanging the whole
 # machine (no AER, no oops, only a power cycle). Scanning is not the risky part.
-set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /lib/functions/e2631-wifi.sh
+set -u
 WIRELESS=/etc/config/wireless
 
 log() { echo "wifi-ap: $*"; }
@@ -168,6 +169,7 @@ for s in $secs; do
 	if [ "$enc_val" = psk2 ]; then uci set "$s.key=$KEY"; fi
 done
 uci commit wireless
+e2631_wifi_seed_bssids || log "could not derive default AP MACs from the factory tag"
 # A bare `wifi reload` has left the interfaces torn down after a config change on this board;
 # the sequence that reliably brings them up is a down/up cycle.
 wifi down >/dev/null 2>&1

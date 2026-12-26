@@ -102,7 +102,10 @@ ports_json() {
 		speed=$(cat "$SYSFS/class/net/$p/speed" 2>/dev/null)
 		[ -n "$speed" ] || speed="-"
 		mac=$(cat "$SYSFS/class/net/$p/address" 2>/dev/null)
-		master=$(readlink -f "$SYSFS/class/net/$p/master" 2>/dev/null | sed 's|.*/||')
+		master=
+		if [ -L "$SYSFS/class/net/$p/master" ]; then
+			master=$(readlink -f "$SYSFS/class/net/$p/master" 2>/dev/null | sed 's|.*/||')
+		fi
 		printf '%s{"name":"%s","label":"%s","role":"%s","state":"%s","carrier":%s,"speed":"%s","master":"%s","mac":"%s"}' \
 			"$sep" "$(esc "$name")" "$(esc "$label")" "$role" \
 			"$(esc "$state")" \

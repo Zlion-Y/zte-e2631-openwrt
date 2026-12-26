@@ -47,8 +47,8 @@ static const struct {
 	{ "defcfg",		0x0500000, 0x0200000, MTD_WRITEABLE },
 	{ "slot0",		0x0700000, 0x1c00000, 0 },
 	{ "slot1",		0x2300000, 0x1c00000, 0 },
-	{ "rootfs",		0x2700000, 0x1000000, 0 },
-	{ "slot1-header",	0x3700000, 0x020000, MTD_WRITEABLE },
+	{ "rootfs",		0x2700000, 0x1100000, 0 },
+	{ "slot1-header",	0x3800000, 0x020000, MTD_WRITEABLE },
 	{ "userdata",		0x3f00000, 0x2f00000, 0 },
 };
 
@@ -144,7 +144,7 @@ static int zx_slotpart_parse(struct mtd_info *master,
 		 * zte,hdr-delta; defaults are this board's geometry.
 		 */
 		in->fs_delta = 0x400000;
-		in->hdr_delta = 0x1400000;
+		in->hdr_delta = 0x1500000;
 		if (!of_property_read_u32_array(np, "zte,slot0", v, 2))
 			in->base[0] = v[0];
 		if (!of_property_read_u32_array(np, "zte,slot1", v, 2))

@@ -1,0 +1,11 @@
+#!/bin/sh
+# /etc/hotplug.d/ntp: the clock is right, schedule rules may run
+
+case "$ACTION" in
+step) ;;
+stratum|periodic) [ "${stratum:-16}" -lt 16 ] 2>/dev/null || exit 0 ;;
+*) exit 0 ;;
+esac
+[ -e /var/run/zmesh/time-valid ] && exit 0
+mkdir -p -m 700 /var/run/zmesh
+touch /var/run/zmesh/time-valid

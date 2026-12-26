@@ -19,6 +19,8 @@
 / {
 	model = "ZTE ZXHN E2631";
 	compatible = "zte,zxhn-e2631", "zte,zx279128s";
+	/* Parallel NAND (bootsel 1), then SPI-NAND (bootsel 3). */
+	zte,boot-nand-controllers = <&e2631_denali &spifc>;
 
 	aliases {
 		ethernet0 = &gmac;
@@ -354,10 +356,32 @@
 	status = "disabled";
 };
 
-&spifc {
-	status = "okay";
+&{/soc} {
+	e2631_denali: nand-controller@d80000 {
+		compatible = "zte,zx279128s-denali-e2631";
+		reg = <0x00d80000 0x20>, <0x00d00000 0x800>,
+		      <0x94000040 0x4>, <0x94200008 0x4>;
+		reg-names = "nand_data", "denali_reg", "boot-select", "pinmux";
+		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
 
-	flash@0 {
+		nand@0 {
+			reg = <0>;
+			label = "denali-nand";
+			nand-bus-width = <8>;
+			nand-ecc-strength = <4>;
+			nand-ecc-step-size = <512>;
+			zte,mtd-layout = <&e2631_mtd_layout>;
+		};
+	};
+};
+
+&spifc {
+	status = "disabled";
+
+	e2631_mtd_layout: flash@0 {
 		compatible = "spi-nand";
 		reg = <0>;
 		spi-max-frequency = <50000000>;
@@ -387,7 +411,7 @@
 			 * from; bases are the two whole-system windows, the
 			 * deltas are inside-slot: rootfs at +0x400000 (forced
 			 * by cspboot's ceil(kSize/erasesize) lookup), the
-			 * version header at +0x1400000.
+			 * version header at +0x1500000.
 			 */
 			zte,slot0 = <0x00700000 0x01c00000>;
 			zte,slot1 = <0x02300000 0x01c00000>;

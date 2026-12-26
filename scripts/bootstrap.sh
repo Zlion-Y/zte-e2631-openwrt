@@ -74,11 +74,24 @@ for f in packages luci; do
 		( cd "$E2631_TREE" && ./scripts/feeds update "$f" 2>&1 | tail -3 )
 	}
 done
+SING_BOX_FEED="$E2631_TREE/feeds/packages"
+SING_BOX_RECIPE="$SING_BOX_FEED/net/sing-box/Makefile"
+if grep -qx 'PKG_VERSION:=1.14.0' "$SING_BOX_RECIPE"; then
+	e2631_need_cmd patch "update the optional sing-box package" || exit 1
+	patch -d "$SING_BOX_FEED" -p1 < "$E2631_KIT/scripts/patches/sing-box-1.14.11.patch"
+fi
 say "installing feed packages"
 ( cd "$E2631_TREE" && ./scripts/feeds install -a 2>&1 | grep -E "Ignoring|Installing" | tail -8 )
 [ -d "$E2631_TREE/package/feeds/packages" ] || die "feed install produced no package/feeds/packages"
 
 # ---- 4. the seed config ----------------------------------------------------
+# OpenWrt caches the target's profile list against its top-level Makefile.
+# An updated image/Makefile.e2631 can remove a device without changing that file.
+target_info="$E2631_TREE/tmp/info/.targetinfo-sanechips"
+if [ -f "$target_info" ] &&
+   grep -qx 'Target-Profile: DEVICE_zte_zxhn-e2631-denali-test' "$target_info"; then
+	rm -f "$target_info" "$E2631_TREE/tmp/info/.scan-targetinfo.stamp"
+fi
 say "seeding .config from seed/e2631.config"
 cp "$E2631_KIT/seed/e2631.config" "$E2631_TREE/.config"
 ( cd "$E2631_TREE" && make defconfig >/dev/null 2>&1 )
