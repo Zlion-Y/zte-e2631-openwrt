@@ -1,0 +1,13 @@
+{
+	"admin/system/e2631-stock": {
+		"title": "Return to Factory Firmware",
+		"order": 71,
+		"action": {
+			"type": "view",
+			"path": "system/e2631-stock"
+		},
+		"depends": {
+			"acl": [ "luci-app-e2631-stock" ]
+		}
+	}
+}

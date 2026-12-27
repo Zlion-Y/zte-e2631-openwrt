@@ -23,6 +23,9 @@
   当前 RAM 诊断版的设备树将闪存窗口设为只读。47 MiB 数据恢复
   以及持久化路径随独立的真机验收放行。
 
+版本名沿用 ZWRT 的 25.12-SNAPSHOT 和 Git 构建号。E2631 通过
+设备 profile 及镜像文件名末尾的机型标识辨认。
+
 ## 标准构建
 
 Linux 或 WSL 原生文件系统中，以普通用户运行下列步骤。
@@ -43,6 +46,13 @@ CONFIG_TARGET_zx279128=y
 CONFIG_TARGET_zx279128_generic=y
 CONFIG_TARGET_zx279128_generic_DEVICE_zte_zxhn-e2631=y
 ~~~
+
+## 界面
+
+默认采用 ZWRT 的 Design 与 Bootstrap 主题、LuCI 标准管理菜单和
+状态页。ZMesh 随镜像交付。系统菜单的「切回原厂系统」是 E2631
+专属入口，通过现有槽位校验证明对侧是完整原厂槽后才切换。
+RAM 预览只显示该入口的状态。其他 LuCI 插件从自定义构建选择。LAN、时区、防火墙、IPv6、无线配置和 LED 状态使用 ZWRT 默认流程。
 
 ## 插件
 

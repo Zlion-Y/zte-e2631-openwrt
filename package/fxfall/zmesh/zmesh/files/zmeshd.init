@@ -1,0 +1,595 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=85
+STOP=15
+USE_PROCD=1
+
+PROG=/usr/sbin/zmeshd
+RUN_DIR=/var/run/zmesh
+CONF_JSON=/var/run/zmesh/zmeshd.json
+SOCK_PATH=/var/run/zmesh/zmeshd.sock
+MODE_FILE=/var/run/zmesh/mode
+# RoomPON (stock ZTE FTTR slaves, in the zte_oem module): the mark is
+# installed with the build option ZMESH_ZTE_ROOMPON; settings: zmesh.roompon
+ROOMPON_MARK=/usr/share/zmesh/roompon
+ROOMPON_CONF=/var/run/zmesh/roompon-conf.json
+ROOMPON_OPTS="enabled require_fttr listen_device listen_port slave_port debug
+	mesh_enable push_meshcfg push_wanled push_ouisn push_linkinfo oui sn
+	poll_interval offline_timeout mf_timeout force_channel zscp_timeout
+	out_read_ms allow_wifi_set allow_mf_set allow_reset upgrade_port
+	upgrade_model"
+ROOMPON_LISTS="master_cap binary_cmpt extra_push"
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# Radio settings of single nodes for zmeshd.json, only the options that are set
+_zmesh_append_node_radio() {
+	local _sec="$1" _m _b _v _e
+	config_get _m "$_sec" al_mac
+	[ -n "$_m" ] || config_get _m "$_sec" node_id
+	case "$_m" in
+		*[!0-9A-Fa-f:]*) return 0 ;;
+		??:??:??:??:??:??) ;;
+		*) return 0 ;;
+	esac
+	for _b in 2g 5g 5gh 6g; do
+		_e=""
+		config_get _v "$_sec" "band_${_b}_channel"
+		[ "$_v" = "auto" ] && _v=0
+		case "$_v" in
+			""|*[!0-9]*|????*) ;;
+			*) _e="${_e}, \"channel\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_htmode"
+		case "$_v" in
+			*[!A-Z0-9]*) ;;
+			HT[1-9]*|VHT[1-9]*|HE[1-9]*|EHT[1-9]*)
+				_e="${_e}, \"htmode\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_txpower"
+		case "$_v" in
+			""|0|*[!0-9]*|???*) ;;
+			*) _e="${_e}, \"txpower\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_power_level"
+		case "$_v" in
+			high|middle|low) _e="${_e}, \"power_level\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_disabled"
+		[ "$_v" = "1" ] && _e="${_e}, \"disabled\": true"
+		[ -n "$_e" ] || continue
+		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"$_m\", \"band\": \"$_b\"$_e}"
+	done
+	return 0
+}
+
+node_radio_cfg_json() {
+	local node_radio_json="" _b _v _quiet=""
+
+	# Off by schedule (zmesh-sched.uc); 5G stays on for a wireless backhaul
+	if [ "$(jsonfilter -i "$RUN_DIR/sched.json" -e '@.all' 2>/dev/null)" = true ]; then
+		config_get _v global backhaul_policy 'wired'
+		case "$_v" in
+		auto|wireless) _quiet=" 2g " ;;
+		*) _quiet=" 2g 5g 6g " ;;
+		esac
+	fi
+	# Bands switched off for the whole mesh
+	for _b in 2g 5g 6g; do
+		config_get _v global "band_${_b}_disabled"
+		case "$_quiet" in *" $_b "*) _v=1 ;; esac
+		[ "$_v" = "1" ] || continue
+		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"*\", \"band\": \"$_b\", \"disabled\": true}"
+	done
+	config_foreach _zmesh_append_node_radio node
+	printf '%s' "$node_radio_json"
+}
+
+# Clients bound to a node or band on the pages
+_zmesh_append_client_pin() {
+	local _sec="$1" _m _n _b
+	config_get _m "$_sec" mac
+	config_get _n "$_sec" pinned_node
+	config_get _b "$_sec" pinned_band
+	[ -n "$_n$_b" ] || return 0
+	case "$_m" in ??:??:??:??:??:??) ;; *) return 0 ;; esac
+	case "$_m$_n" in *[!0-9A-Fa-f:]*) return 0 ;; esac
+	case "$_b" in 2g|5g) ;; *) _b="" ;; esac
+	client_pin_json="${client_pin_json:+$client_pin_json, }{\"mac\": \"$_m\", \"node\": \"$_n\", \"band\": \"$_b\"}"
+}
+
+client_pins_json() {
+	local client_pin_json=""
+
+	config_foreach _zmesh_append_client_pin client
+	printf '%s' "$client_pin_json"
+}
+
+generate_json_config() {
+	local role bridge ssid psk enc ubus_pass mod_dir profile_dir hook_dir
+	local smart_connect band_steering roam_11k roam_11v roam_11r
+	local mobility_domain roam_rssi_2g roam_rssi_5g roam_rssi_threshold
+	local roam_hysteresis roam_auto_steer roam_force fast_roam_offload
+	local wps_gate_1905 fttr_auto_enroll
+	local ssid_5g psk_5g enc_5g ssid_5gh psk_5gh enc_5gh
+	local essid_suffix hidden wifi5_compat beacon_interval zte_acd arch_mode local_model
+	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
+	local backhaul_policy backhaul_channel mesh_id mesh_key
+
+	config_get role global role 'controller'
+	config_get bridge global bridge 'br-lan'
+	config_get ssid global ssid 'ZMesh'
+	config_get psk global passphrase ''
+	[ -z "$psk" ] && config_get psk global key ''
+	config_get enc global encryption 'sae-mixed'
+	config_get ssid_5g global ssid_5g ''
+	config_get psk_5g global passphrase_5g ''
+	[ -z "$psk_5g" ] && config_get psk_5g global key_5g ''
+	config_get enc_5g global encryption_5g ''
+	config_get ssid_5gh global ssid_5gh ''
+	config_get psk_5gh global passphrase_5gh ''
+	[ -z "$psk_5gh" ] && config_get psk_5gh global key_5gh ''
+	config_get enc_5gh global encryption_5gh ''
+	config_get ubus_pass global ubus_pass ''
+	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
+	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
+	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
+
+	config_get_bool smart_connect global smart_connect 1
+	config_get_bool band_steering global band_steering 1
+	config_get_bool roam_11k global roam_11k 1
+	config_get_bool roam_11v global roam_11v 1
+	config_get roam_11r global roam_11r 'auto'
+	config_get mobility_domain global mobility_domain '5a4d'
+	config_get roam_rssi_2g global roam_rssi_2g '-78'
+	config_get roam_rssi_5g global roam_rssi_5g '-74'
+	config_get roam_rssi_threshold global roam_rssi_threshold '-74'
+	config_get roam_hysteresis global roam_hysteresis '8'
+	config_get_bool roam_auto_steer global roam_auto_steer 1
+	config_get_bool roam_force global roam_force 0
+	config_get_bool fast_roam_offload global fast_roam_offload 1
+	config_get_bool wps_gate_1905 global wps_gate_1905 1
+	config_get_bool fttr_auto_enroll global fttr_auto_enroll 1
+
+	# Fronthaul handed to stock agents; zmeshd fills empty split-band
+	# 5G/6G credentials the way files/sync-local-wifi.uc does
+	config_get essid_suffix global essid_suffix '-5G'
+	config_get_bool hidden global hidden 0
+	config_get_bool wifi5_compat global wifi5_compat 0
+	# Stock ZTE agents: M2 Manufacturer = theirs, so they run ACD queries
+	config_get_bool zte_acd global zte_acd 0
+	config_get arch_mode global arch_mode 'zmesh_hybrid'
+	local_model="$(tr -d '\r\n' < /tmp/sysinfo/model 2>/dev/null || true)"
+	config_get beacon_interval global beacon_interval '100'
+	case "$beacon_interval" in ''|*[!0-9]*) beacon_interval=100 ;; esac
+	config_get_bool guest_enabled global guest_enabled 0
+	config_get guest_ssid global guest_ssid ''
+	config_get guest_key global guest_key ''
+	[ -n "$guest_key" ] || config_get guest_key global guest_passphrase ''
+	[ "$guest_enabled" -eq 1 ] || guest_ssid=""
+	config_get_bool iot_enabled global iot_enabled 0
+	config_get iot_ssid global iot_ssid ''
+	config_get iot_key global iot_key ''
+	[ -n "$iot_key" ] || config_get iot_key global iot_passphrase ''
+	[ "$iot_enabled" -eq 1 ] || iot_ssid=""
+	config_get acl_mode global acl_mode 'disabled'
+
+	# Not backhaul_mode: that one was 'auto' everywhere and did nothing
+	config_get backhaul_policy global backhaul_policy 'wired'
+	if [ "$backhaul_policy" != wired ] && [ ! -x /usr/libexec/zmesh-backhaul ]; then
+		logger -t zmeshd -p daemon.warn \
+			"backhaul_policy $backhaul_policy needs the package zmesh-backhaul, wired is used"
+		# The nodes would look for a mesh that is not there
+		backhaul_policy=wired
+	fi
+	config_get backhaul_channel global backhaul_channel '36'
+	case "$backhaul_channel" in ''|*[!0-9]*) backhaul_channel=36 ;; esac
+	config_get mesh_id global mesh_id 'ZMesh-11S-BACKHAUL'
+	config_get mesh_key global mesh_key ''
+	if [ "$backhaul_policy" != wired ] && [ "$role" != agent ] && [ "${#mesh_key}" -lt 8 ]; then
+		mesh_key=$(hexdump -vn 12 -e '1/1 "%02x"' /dev/urandom)
+		uci -q batch <<-EOT
+			set zmesh.global.mesh_key='$mesh_key'
+			commit zmesh
+		EOT
+	fi
+
+	local acl_macs_json="" acl_mac_count=0
+	_zmesh_append_acl() {
+		local _m="$1"
+		case "$_m" in
+			""|*[!0-9A-Fa-f:-]*) return 0 ;;
+		esac
+		acl_mac_count=$((acl_mac_count + 1))
+		if [ -n "$acl_macs_json" ]; then
+			acl_macs_json="${acl_macs_json}, \"$_m\""
+		else
+			acl_macs_json="\"$_m\""
+		fi
+	}
+	config_list_foreach global acl_mac _zmesh_append_acl
+	# A stock ZTE agent holds 64 entries for both bands together
+	case "$zte_acd:$acl_mode" in
+	1:allow|1:deny)
+		[ "$acl_mac_count" -le 32 ] || \
+			logger -t zmeshd "acl_mac has $acl_mac_count entries: stock ZTE mesh agents get the first 32 per band, the rest are not applied on them"
+		;;
+	esac
+
+	local trusted_ports_json=""
+	local _tp_seen=" "
+	_zmesh_append_tp() {
+		local _p="$1"
+		case "$_p" in
+			""|*[!A-Za-z0-9._-]*) return 0 ;;
+		esac
+		case "$_tp_seen" in
+			*" $_p "*) return 0 ;;
+		esac
+		_tp_seen="${_tp_seen}${_p} "
+		if [ -n "$trusted_ports_json" ]; then
+			trusted_ports_json="${trusted_ports_json}, \"$(json_escape "$_p")\""
+		else
+			trusted_ports_json="\"$(json_escape "$_p")\""
+		fi
+	}
+	config_list_foreach global trusted_port _zmesh_append_tp
+	if [ "$fttr_auto_enroll" -eq 1 ] && \
+	   [ "$(uci -q get zte_fttr.global.enabled 2>/dev/null || echo 0)" = "1" ]; then
+		_zmesh_append_tp "fttr0"
+	fi
+
+	mkdir -p "$RUN_DIR"
+	# hostapd (user network) answers on sockets in it; the files are 0600
+	chmod 755 "$RUN_DIR" 2>/dev/null || true
+	(
+		umask 077
+		cat > "${CONF_JSON}.tmp.$$" <<EOF
+{
+  "role": "$(json_escape "$role")",
+  "fttr_master": $(fttr_master),
+  "bridge": "$(json_escape "$bridge")",
+  "ssid": "$(json_escape "$ssid")",
+  "passphrase": "$(json_escape "$psk")",
+  "encryption": "$(json_escape "$enc")",
+  "ssid_5g": "$(json_escape "$ssid_5g")",
+  "passphrase_5g": "$(json_escape "$psk_5g")",
+  "encryption_5g": "$(json_escape "$enc_5g")",
+  "ssid_5gh": "$(json_escape "$ssid_5gh")",
+  "passphrase_5gh": "$(json_escape "$psk_5gh")",
+  "encryption_5gh": "$(json_escape "$enc_5gh")",
+  "ubus_pass": "$(json_escape "$ubus_pass")",
+  "smart_connect": $smart_connect,
+  "band_steering": $band_steering,
+  "roam_11k": $roam_11k,
+  "roam_11v": $roam_11v,
+  "roam_11r": "$(json_escape "$roam_11r")",
+  "mobility_domain": "$(json_escape "$mobility_domain")",
+  "roam_rssi_2g": $roam_rssi_2g,
+  "roam_rssi_5g": $roam_rssi_5g,
+  "roam_rssi_threshold": $roam_rssi_threshold,
+  "roam_hysteresis": $roam_hysteresis,
+  "roam_auto_steer": $roam_auto_steer,
+  "roam_force": $roam_force,
+  "fast_roam_offload": $fast_roam_offload,
+  "wps_gate_1905": $wps_gate_1905,
+  "trusted_ports": [$trusted_ports_json],
+  "essid_suffix": "$(json_escape "$essid_suffix")",
+  "hidden": $hidden,
+  "wifi5_compat": $wifi5_compat,
+  "zte_acd": $zte_acd,
+  "arch_mode": "$(json_escape "$arch_mode")",
+  "local_model": "$(json_escape "$local_model")",
+  "beacon_interval": $beacon_interval,
+  "guest_ssid": "$(json_escape "$guest_ssid")",
+  "guest_key": "$(json_escape "$guest_key")",
+  "iot_ssid": "$(json_escape "$iot_ssid")",
+  "iot_key": "$(json_escape "$iot_key")",
+  "acl_mode": "$(json_escape "$acl_mode")",
+  "acl_macs": [$acl_macs_json],
+  "backhaul_policy": "$(json_escape "$backhaul_policy")",
+  "backhaul_channel": $backhaul_channel,
+  "mesh_id": "$(json_escape "$mesh_id")",
+  "mesh_key": "$(json_escape "$mesh_key")",
+  "mod_dir": "$(json_escape "$mod_dir")",
+  "profile_dir": "$(json_escape "$profile_dir")",
+  "hook_dir": "$(json_escape "$hook_dir")",
+  "node_radio_cfg": [$(node_radio_cfg_json)],
+  "client_pins": [$(client_pins_json)]
+}
+EOF
+		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true
+		mv -f "${CONF_JSON}.tmp.$$" "$CONF_JSON"
+	)
+}
+
+# 0 for uci false values, else 1 (unset: $2)
+uci_bool() {
+	case "${1:-$2}" in
+	0|off|false|no|disabled) echo 0 ;;
+	*) echo 1 ;;
+	esac
+}
+
+fttr_master() {
+	[ "$(uci -q get zte_fttr.global.enabled)" = "1" ] && echo true || echo false
+}
+
+# RoomPON built in and switched on (off by default)
+roompon_enabled() {
+	[ -e "$ROOMPON_MARK" ] || return 1
+	[ "$(uci -q get zmesh.roompon)" = "roompon" ] || return 1
+	[ "$(uci_bool "$(uci -q get zmesh.roompon.enabled)" 0)" = 1 ]
+}
+
+# RoomPON runs on this unit: switched on and, unless require_fttr is 0, an
+# FTTR master
+roompon_wanted() {
+	roompon_enabled || return 1
+	[ "$(uci_bool "$(uci -q get zmesh.roompon.require_fttr)" 1)" = 1 ] || return 0
+	[ "$(uci -q get zte_fttr.global.enabled)" = "1" ]
+}
+
+# zmesh.roompon as JSON for the module (all values as strings, lists as
+# arrays); removed when RoomPON is not wanted. zmeshd reads it at start and
+# on SIGHUP.
+generate_roompon_conf() {
+	local o v i sep sep2
+
+	if ! roompon_wanted; then
+		rm -f "$ROOMPON_CONF"
+		return 0
+	fi
+	mkdir -p "$RUN_DIR"
+	chmod 755 "$RUN_DIR" 2>/dev/null || true
+	(
+		umask 077
+		{
+			printf '{'
+			sep=
+			for o in $ROOMPON_OPTS; do
+				v=$(uci -q get "zmesh.roompon.$o") || continue
+				printf '%s\n  "%s": "%s"' "$sep" "$o" "$(json_escape "$v")"
+				sep=,
+			done
+			for o in $ROOMPON_LISTS; do
+				v=$(uci -q get "zmesh.roompon.$o") || continue
+				printf '%s\n  "%s": [' "$sep" "$o"
+				sep2=
+				for i in $v; do
+					printf '%s"%s"' "$sep2" "$(json_escape "$i")"
+					sep2=', '
+				done
+				printf ']'
+				sep=,
+			done
+			printf '\n}\n'
+		} > "${ROOMPON_CONF}.tmp.$$"
+		mv -f "${ROOMPON_CONF}.tmp.$$" "$ROOMPON_CONF"
+	)
+}
+
+# full: Mesh on; mgmt: Mesh off (or prplMesh runs it) but RoomPON wanted,
+# zmeshd runs for it alone (--mgmt-only); off: nothing to run
+zmesh_mode() {
+	local enabled fttr_slave prpl
+
+	enabled=$(uci_bool "$(uci -q get zmesh.global.enabled)" 1)
+	fttr_slave=$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)
+	prpl=$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)
+	if [ "$fttr_slave" = 1 ]; then
+		echo off
+	elif [ "$enabled" = 1 ] && [ "$prpl" != 1 ]; then
+		echo full
+	elif roompon_wanted; then
+		echo mgmt
+	else
+		echo off
+	fi
+}
+
+generate_mgmt_json_config() {
+	mkdir -p "$RUN_DIR"
+	chmod 755 "$RUN_DIR" 2>/dev/null || true
+	(
+		umask 077
+		printf '{\n  "mgmt_only": true,\n  "fttr_master": %s\n}\n' "$(fttr_master)" \
+			> "${CONF_JSON}.tmp.$$"
+		mv -f "${CONF_JSON}.tmp.$$" "$CONF_JSON"
+	)
+}
+
+# Mesh off, RoomPON on: zmeshd only serves the module (no 1905, no Wi-Fi)
+start_mgmt_only() {
+	local mod_dir profile_dir
+
+	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
+	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
+	generate_mgmt_json_config
+	echo mgmt > "$MODE_FILE"
+	procd_open_instance zmeshd
+	procd_set_param command "$PROG" \
+		--sock "$SOCK_PATH" \
+		--config "$CONF_JSON" \
+		--mod-dir "$mod_dir" \
+		--profile-dir "$profile_dir" \
+		--mgmt-only
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+seed_enroll_file() {
+	local state_dir="${ZMESH_STATE_DIR:-/etc/zmesh}"
+	local efile="${state_dir}/enrolled"
+	local tmp="${efile}.seed.$$"
+
+	# ${tmp}.in below goes into it already
+	mkdir -p "$state_dir"
+	chmod 700 "$state_dir" 2>/dev/null || true
+	(
+		config_load zmesh 2>/dev/null || exit 0
+		_z_node() { local _a; config_get _a "$1" al_mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
+		config_foreach _z_node node
+	) > "${tmp}.in" 2>/dev/null || true
+	if [ -f /etc/config/zte_mesh ]; then
+		(
+			config_load zte_mesh 2>/dev/null || exit 0
+			_zm_en() { local _a; config_get _a "$1" mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
+			config_foreach _zm_en enrolled
+		) >> "${tmp}.in" 2>/dev/null || true
+	fi
+	[ -s "${tmp}.in" ] || { rm -f "${tmp}.in"; return 0; }
+	(
+		umask 077
+		{
+			[ -f "$efile" ] && cat "$efile"
+			cat "${tmp}.in"
+		} | tr 'A-F' 'a-f' | grep -E '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' | sort -u > "$tmp"
+		chmod 600 "$tmp" 2>/dev/null || true
+		mv -f "$tmp" "$efile"
+	)
+	rm -f "${tmp}.in"
+}
+
+# Give the local Wi-Fi back once: sync-local-wifi --restore removes all its
+# marks (zmesh_orig_*, zmesh_sched_off, the guest, IoT and additional sections),
+# and without them there is nothing to restore on the reloads that follow while
+# Mesh is off
+restore_local_wifi_if_disabled() {
+	local en slave rl
+	grep -qE 'zmesh_(orig|guest|iot|bss|sched)_' /etc/config/wireless 2>/dev/null || return 0
+	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 1)"
+	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
+	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"
+	if [ "$en" = "0" ] && [ "$slave" != "1" ] && [ "$rl" != "agent" ] && \
+	   [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+		/usr/libexec/zmesh/sync-local-wifi --restore >/dev/null 2>&1 || true
+	fi
+}
+
+# An agent or FTTR slave gets its Wi-Fi from the controller: guest, IoT and
+# additional APs from its time as a controller go away, zmesh-agent would run
+# them as its own
+drop_controller_aps() {
+	grep -qE 'zmesh_(guest|iot|bss|sched)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
+	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
+		[ "$(uci -q get zmesh.global.role)" = agent ] || return 0
+	[ ! -x /usr/libexec/zmesh/sync-local-wifi ] || \
+		/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
+}
+
+start_service() {
+	local enabled role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
+	config_load zmesh
+	config_get_bool enabled global enabled 1
+	generate_roompon_conf
+	[ "$enabled" -eq 1 ] || restore_local_wifi_if_disabled
+	drop_controller_aps
+	case "$(zmesh_mode)" in
+	off) return 0 ;;
+	mgmt) start_mgmt_only; return 0 ;;
+	esac
+
+	config_get role global role 'controller'
+	config_get bridge global bridge 'br-lan'
+	config_get ssid global ssid 'ZMesh'
+	config_get psk global passphrase ''
+	[ -z "$psk" ] && config_get psk global key ''
+	config_get enc global encryption 'sae-mixed'
+	config_get udp_port global udp_port '0'
+	config_get ubus_user global ubus_user 'root'
+	config_get ubus_pass global ubus_pass ''
+	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
+	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
+	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
+	seed_enroll_file
+	generate_json_config
+	if [ "$role" != "agent" ]; then
+		if [ -n "$psk" ] || [ "$ssid" != "ZMesh" ]; then
+			[ -x /etc/init.d/zmesh-agent ] && /etc/init.d/zmesh-agent stop >/dev/null 2>&1 || true
+		fi
+		if [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
+		fi
+	fi
+
+	echo full > "$MODE_FILE"
+	procd_open_instance zmeshd
+	procd_set_param command "$PROG" \
+		--sock "$SOCK_PATH" \
+		--config "$CONF_JSON" \
+		--bridge "$bridge" \
+		--role "$role" \
+		--ssid "$ssid" \
+		--encryption "$enc" \
+		--udp-port "$udp_port" \
+		--mod-dir "$mod_dir" \
+		--profile-dir "$profile_dir" \
+		--hook-dir "$hook_dir"
+	[ -n "$ubus_user" ] && procd_append_param command --ubus-user "$ubus_user"
+	procd_set_param respawn 3600 5 5
+	procd_set_param file /etc/config/zmesh
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	restore_local_wifi_if_disabled
+}
+
+reload_service() {
+	local enabled role mode
+	config_load zmesh
+	config_get_bool enabled global enabled 1
+	drop_controller_aps
+	mode=$(zmesh_mode)
+	if [ "$enabled" -ne 1 ] && [ "$mode" = off ]; then
+		if enabled; then
+			# Runs no instance now, but unlike stop it keeps the service
+			# and its reload triggers registered, so that Mesh switched on
+			# through uci, or RoomPON when the FTTR master is switched on,
+			# starts zmeshd again. With the init script disabled the
+			# service stays out of procd.
+			start
+		else
+			stop
+		fi
+		return 0
+	fi
+	# Going from or to --mgmt-only takes a restart
+	if [ "$mode" = mgmt ] || [ "$(cat "$MODE_FILE" 2>/dev/null)" = mgmt ]; then
+		if [ "$mode" = mgmt ] && [ "$(cat "$MODE_FILE" 2>/dev/null)" = mgmt ] &&
+		   [ -S "$SOCK_PATH" ] && procd_running zmeshd; then
+			generate_roompon_conf
+			generate_mgmt_json_config
+			procd_send_signal zmeshd '*' HUP 2>/dev/null || true
+		else
+			start
+		fi
+		return 0
+	fi
+	config_get role global role 'controller'
+	seed_enroll_file
+	generate_json_config
+	generate_roompon_conf
+	if [ -S "$SOCK_PATH" ] && procd_running zmeshd; then
+		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
+		if [ "$role" != "agent" ] && [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
+		fi
+		return 0
+	fi
+	start
+}
+
+service_triggers() {
+	# zte_fttr: fttr0 is a trusted port only while FTTR is on, and RoomPON
+	# runs only on an FTTR master (require_fttr)
+	procd_add_reload_trigger "zmesh" "zte_fttr"
+}

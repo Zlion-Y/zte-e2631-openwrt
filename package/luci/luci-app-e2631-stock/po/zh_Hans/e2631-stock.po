@@ -1,0 +1,28 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "Return to Factory Firmware"
+msgstr "切回原厂系统"
+
+msgid "Factory return is available from an installed system."
+msgstr "安装到固件槽后可使用原厂切换。"
+
+msgid "An intact factory slot could not be verified."
+msgstr "未能验证完整的原厂固件槽。"
+
+msgid "The verified factory slot can be selected for the next boot."
+msgstr "原厂固件槽已验证，可选择从该槽启动。"
+
+msgid "Switch to the factory slot and reboot the router?"
+msgstr "切换到原厂固件槽并重启路由器？"
+
+msgid "Switch and reboot"
+msgstr "切换并重启"
+
+msgid "Factory slot selected. Rebooting…"
+msgstr "已选择原厂固件槽，正在重启…"
+
+msgid "Factory slot switch failed."
+msgstr "原厂固件槽切换失败。"

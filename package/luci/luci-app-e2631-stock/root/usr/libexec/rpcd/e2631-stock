@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+
+. /usr/share/libubox/jshn.sh
+
+fw=/usr/sbin/e2631-fwslot
+
+reply() {
+	json_init
+	json_add_boolean ok "$1"
+	json_add_string status "$2"
+	json_dump
+}
+
+check_stock() {
+	# Only a running persistent E2631 system has the slot role needed here.
+	if ! grep -qsE ' /(|rom) squashfs ' /proc/mounts; then
+		reply 0 ram
+		return 1
+	fi
+	if ! "$fw" upgrade-check >/dev/null 2>&1; then
+		reply 0 unavailable
+		return 1
+	fi
+}
+
+case "$1:$2" in
+	list:)
+		echo '{"status":{},"switch":{"confirm":"Boolean"}}'
+		;;
+	call:status)
+		check_stock && reply 1 ready
+		;;
+	call:switch)
+		request=$(cat)
+		json_load "$request" && json_get_var confirm confirm
+		if [ "$confirm" != 1 ]; then
+			reply 0 unconfirmed
+			exit 0
+		fi
+
+		lock=/tmp/e2631-stock-switch.lock
+		if ! mkdir "$lock"; then
+			reply 0 busy
+			exit 0
+		fi
+		check_stock || { rmdir "$lock"; exit 0; }
+		if ! "$fw" switch >/dev/null 2>&1; then
+			rmdir "$lock"
+			reply 0 failed
+			exit 0
+		fi
+		reply 1 rebooting
+		(sleep 2; /sbin/reboot) </dev/null >/dev/null 2>&1 &
+		;;
+esac

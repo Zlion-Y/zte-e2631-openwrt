@@ -1,0 +1,11 @@
+{
+	"luci-app-e2631-stock": {
+		"description": "Inspect and return to the E2631 factory slot",
+		"read": {
+			"ubus": { "e2631-stock": [ "status" ] }
+		},
+		"write": {
+			"ubus": { "e2631-stock": [ "switch" ] }
+		}
+	}
+}

@@ -160,7 +160,6 @@ menuconfig INITOPT
 
 menuconfig VERSIONOPT
 	bool "Version configuration options" if IMAGEOPT
-	default y if TARGET_zx279128_generic_DEVICE_zte_zxhn-e2631
 	default n
 	help
 		These options allow to override the version information embedded in
@@ -174,7 +173,6 @@ if VERSIONOPT
 	config VERSION_DIST
 		string
 		prompt "Release distribution"
-		default "E2631 ZWRT" if TARGET_zx279128_generic_DEVICE_zte_zxhn-e2631
 		default "ZWRT"
 		help
 			This is the name of the release distribution.
