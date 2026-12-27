@@ -61,6 +61,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <mtd/mtd-user.h>
 
@@ -1285,19 +1286,71 @@ static uint32_t native_be32(const uint8_t *p)
 	       (uint32_t)p[2] << 8 | p[3];
 }
 
-static size_t native_read_image(const char *path, uint8_t *buf, size_t limit)
+static FILE *native_open_image(const char *path, const char *member, pid_t *pid)
 {
-	FILE *f = fopen(path, "rb");
-	size_t len;
-	int tail;
+	int output[2];
+
+	*pid = 0;
+	if (!member)
+		return fopen(path, "rb");
+	if (pipe(output) < 0)
+		die("could not create a native image pipe");
+	*pid = fork();
+	if (*pid < 0)
+		die("could not start tar");
+	if (*pid == 0) {
+		close(output[0]);
+		if (dup2(output[1], STDOUT_FILENO) < 0)
+			_exit(126);
+		close(output[1]);
+		execlp("tar", "tar", "-xOf", path, member, (char *)NULL);
+		_exit(127);
+	}
+	close(output[1]);
+	return fdopen(output[0], "rb");
+}
+
+static size_t native_read_image(const char *path, const char *member, uint8_t *body,
+			       uint8_t *header, size_t header_len, size_t limit,
+			       uint32_t *payload_crc)
+{
+	uint8_t chunk[32 * 1024];
+	uint32_t crc = 0xffffffffu;
+	size_t len = header_len;
+	pid_t pid, result;
+	FILE *f = native_open_image(path, member, &pid);
+	int status;
 
 	if (!f)
 		die(path);
-	len = fread(buf, 1, limit, f);
-	tail = fgetc(f);
-	if (!len || tail != EOF || ferror(f))
+	if (fread(header, 1, header_len, f) != header_len)
+		die("invalid native image header");
+	if (body)
+		memcpy(body, header, header_len);
+	while (len < limit) {
+		size_t count = limit - len < sizeof(chunk) ? limit - len : sizeof(chunk);
+
+		count = fread(chunk, 1, count, f);
+		if (!count)
+			break;
+		if (payload_crc)
+			crc = crc32_update(crc, chunk, count);
+		if (body)
+			memcpy(body + len, chunk, count);
+		len += count;
+	}
+	if (fgetc(f) != EOF || ferror(f))
 		die("invalid native image size or read failure");
 	fclose(f);
+	if (pid) {
+		do {
+			result = waitpid(pid, &status, 0);
+		} while (result < 0 && errno == EINTR);
+		if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
+			die("could not extract native image member");
+	}
+	if (payload_crc)
+		*payload_crc = crc ^ 0xffffffffu;
 	return len;
 }
 
@@ -1317,10 +1370,10 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 	const size_t kofs = OUTER_HDR_SIZE + VER_HDR_SIZE + KERNEL_MAGIC_SIZE;
 	struct slot_state current, fallback;
 	struct package p = { .body_len = openwrt_header_offset };
-	uint8_t hdr[VER_HDR_SIZE], uimage[64], *body, *k, *rf;
+	uint8_t hdr[VER_HDR_SIZE], uimage[64], squashfs[96], *k = NULL, *rf = NULL;
 	size_t klen, rlen, rend;
 	uint64_t used;
-	uint32_t serial;
+	uint32_t payload_crc, kernel_crc, serial;
 	struct mtd m;
 	int running = slot_index(running_slot_offset());
 
@@ -1328,59 +1381,71 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 		die("native upgrade cannot identify the running slot");
 	slot_state_read(running, &current);
 	slot_state_read(running ^ 1, &fallback);
-	if (!current.intact || current.identity != ID_OURS ||
+	if (!current.intact ||
 	    memcmp(current.hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1) ||
 	    rd32(current.hdr, H_BOOT_INCLUDED) ||
 	    rd32(current.hdr, H_FW_SIZE) != openwrt_header_offset ||
+	    rd32(current.hdr, H_KERNEL_FILEOFS) != kofs ||
+	    rd32(current.hdr, H_FS_FILEOFS) != OUTER_HDR_SIZE + VER_HDR_SIZE + openwrt_rootfs_offset ||
 	    rd32(current.hdr, H_SLOT0) != slot_start[0] ||
 	    rd32(current.hdr, H_SLOT1) != slot_start[1])
 		die("native upgrade requires an intact existing E2631 OpenWrt slot");
+	/* E2631 OP 1.9.4 used its release tag in the slot header. Accept it
+	 * here, without changing how other commands classify unknown slots.
+	 */
+	if (current.identity != ID_OURS &&
+	    (memcmp(current.hdr + H_VERSION, "v1.9.4", 6) ||
+	     (current.hdr[H_VERSION + 6] && current.hdr[H_VERSION + 6] != '-')))
+		die("native upgrade requires an E2631 OpenWrt or ZWRT image");
 	if (upgrade_guard(&fallback, false))
 		die("native upgrade requires an intact factory fallback slot");
 
-	body = p.data = malloc(p.body_len);
-	if (!body)
-		die("native slot buffer allocation failed");
-	p.body = body;
-	k = body + KERNEL_MAGIC_SIZE;
-	rf = body + openwrt_rootfs_offset;
-	memset(body, 0xff, p.body_len);
-	memcpy(body, marker, sizeof(marker));
+	slot_open_or_die(&m, running, false);
+	if (m.base || m.info.size != slot_span || m.info.erasesize != block)
+		die("native upgrade requires a whole E2631 slot partition");
+	mtd_read(&m, KERNEL_MAGIC_SIZE, uimage, sizeof(uimage));
+	mtd_read(&m, openwrt_rootfs_offset, squashfs, sizeof(squashfs));
+	if (native_be32(uimage) != 0x27051956 || memcmp(squashfs, "hsqs", 4))
+		die("running slot does not contain an OpenWrt uImage and SquashFS");
+	close(m.fd);
 
-	klen = native_read_image(kernel, k, kmax);
-	rlen = native_read_image(rootfs, rf, rmax);
-	if (klen < sizeof(uimage) || native_be32(k) != 0x27051956 ||
-	    native_be32(k + 12) != klen - sizeof(uimage) ||
-	    native_be32(k + 16) != 0x40008000 ||
-	    native_be32(k + 20) != 0x40008000 ||
-	    memcmp(k + 28, "\005\002\002\000", 4) ||
-	    native_be32(k + 24) != crc32(k + sizeof(uimage), klen - sizeof(uimage)))
+	if (!check) {
+		p.body = p.data = malloc(p.body_len);
+		if (!p.body)
+			die("native slot buffer allocation failed");
+		k = p.data + KERNEL_MAGIC_SIZE;
+		rf = p.data + openwrt_rootfs_offset;
+		memset(p.data, 0xff, p.body_len);
+		memcpy(p.data, marker, sizeof(marker));
+	}
+
+	klen = native_read_image(kernel, rootfs ? NULL : "sysupgrade-zte_zxhn-e2631/kernel",
+				 k, uimage, sizeof(uimage), kmax, &payload_crc);
+	if (native_be32(uimage) != 0x27051956 ||
+	    native_be32(uimage + 12) != klen - sizeof(uimage) ||
+	    native_be32(uimage + 16) != 0x40008000 ||
+	    native_be32(uimage + 20) != 0x40008000 ||
+	    memcmp(uimage + 28, "\005\002\002\000", 4) ||
+	    native_be32(uimage + 24) != payload_crc)
 		die("invalid persistent ARM uImage payload");
-	memcpy(uimage, k, sizeof(uimage));
+	kernel_crc = native_be32(uimage + 4);
 	memset(uimage + 4, 0, 4);
-	if (native_be32(k + 4) != crc32(uimage, sizeof(uimage)))
+	if (kernel_crc != crc32(uimage, sizeof(uimage)))
 		die("invalid persistent uImage header CRC");
-	memset(k + klen, 0, kmax - klen);
+	if (!check)
+		memset(k + klen, 0, kmax - klen);
 
-	if (rlen < 96 || memcmp(rf, "hsqs", 4))
+	rlen = native_read_image(rootfs ? rootfs : kernel,
+				 rootfs ? NULL : "sysupgrade-zte_zxhn-e2631/root",
+				 rf, squashfs, sizeof(squashfs), rmax, NULL);
+	if (memcmp(squashfs, "hsqs", 4))
 		die("native rootfs must be SquashFS");
-	used = rd32(rf, 40) | (uint64_t)rd32(rf, 44) << 32;
-	if (used < 96 || used > rlen)
+	used = rd32(squashfs, 40) | (uint64_t)rd32(squashfs, 44) << 32;
+	if (used < sizeof(squashfs) || used > rlen)
 		die("invalid SquashFS extent");
 	rend = ((size_t)used + block - 1) / block * block;
 	if (rend > rmax - block || rlen > rend)
 		die("native image leaves insufficient room for the internal overlay");
-
-	memcpy(hdr, current.hdr, sizeof(hdr));
-	memset(hdr + H_VERSION, 0, 32);
-	memcpy(hdr + H_VERSION, "OpenWrt ZWRT", sizeof("OpenWrt ZWRT") - 1);
-	wr32(hdr, H_KERNEL_FILEOFS, kofs);
-	wr32(hdr, H_KERNEL_SIZE, kmax);
-	wr32(hdr, H_KERNEL_CRC, crc32(k, kmax));
-	wr32(hdr, H_FS_FILEOFS, OUTER_HDR_SIZE + VER_HDR_SIZE + openwrt_rootfs_offset);
-	wr32(hdr, H_FS_SIZE, rend);
-	wr32(hdr, H_FS_CRC, crc32(rf, rend));
-	wr32(hdr, H_CRC, crc32(hdr, H_CRC));
 
 	slot_open_or_die(&m, running, !check);
 	if (m.base || m.info.size != slot_span || m.info.erasesize != block)
@@ -1390,6 +1455,17 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 	check_slot_block(&m, openwrt_header_offset);
 
 	if (!check) {
+		memcpy(hdr, current.hdr, sizeof(hdr));
+		memset(hdr + H_VERSION, 0, 32);
+		memcpy(hdr + H_VERSION, "OpenWrt ZWRT", sizeof("OpenWrt ZWRT") - 1);
+		wr32(hdr, H_KERNEL_FILEOFS, kofs);
+		wr32(hdr, H_KERNEL_SIZE, kmax);
+		wr32(hdr, H_KERNEL_CRC, crc32(k, kmax));
+		wr32(hdr, H_FS_FILEOFS, OUTER_HDR_SIZE + VER_HDR_SIZE + openwrt_rootfs_offset);
+		wr32(hdr, H_FS_SIZE, rend);
+		wr32(hdr, H_FS_CRC, crc32(rf, rend));
+		wr32(hdr, H_CRC, crc32(hdr, H_CRC));
+
 		serial = max_serial();
 		if (serial == UINT32_MAX)
 			die("cannot select a greater slot serial");
@@ -1580,9 +1656,9 @@ int main(int argc, char **argv)
 		return cmd_userdata_state();
 	if (argc == 3 && !strcmp(argv[1], "check"))
 		return cmd_check(argv[2]);
-	if (argc == 4 && !strcmp(argv[1], "native-check"))
+	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "native-check"))
 		return cmd_native(argv[2], argv[3], true);
-	if (argc == 4 && !strcmp(argv[1], "native-upgrade"))
+	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "native-upgrade"))
 		return cmd_native(argv[2], argv[3], false);
 	if (argc == 2 && !strcmp(argv[1], "upgrade-check"))
 		return cmd_upgrade_check();
@@ -1639,6 +1715,8 @@ int main(int argc, char **argv)
 
 	fprintf(stderr,
 		"usage: e2631-fwslot check <package.bin>    verify a package without writing\n"
+	"       e2631-fwslot native-check <sysupgrade.tar>  verify the native image and slots\n"
+	"       e2631-fwslot native-upgrade <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
 		"       e2631-fwslot upgrade-check         verify the in-place upgrade prerequisites\n"
 		"       e2631-fwslot upgrade <package.bin> [--no-fallback-check]\n"
 		"                                          rewrite the RUNNING slot in place\n"
