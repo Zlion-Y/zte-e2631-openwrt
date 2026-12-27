@@ -147,6 +147,9 @@ e2631_create_devnode /dev/ubi0_0 c /sys/class/ubi/ubi0_0/dev || die "no userdata
 mnt=$(mktemp -d /tmp/e2631-udfmt.XXXXXX) || die "cannot create a temporary mountpoint"
 echo "APPLY: mount -t ubifs /dev/ubi0_0 $mnt  (creates the filesystem)"
 mount -t ubifs -o chk_data_crc /dev/ubi0_0 "$mnt" || die "cannot initialize UBIFS on the new userdata volume"
+printf '%s\n' e2631-zwrt-overlay-v1 >"$mnt/.e2631-extroot" ||
+	die "cannot record userdata ownership"
+
 umount "$mnt" || die "cannot unmount the initialized volume"
 rmdir "$mnt"
 mnt=""

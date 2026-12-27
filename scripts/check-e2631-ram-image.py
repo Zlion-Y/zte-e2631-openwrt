@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the E2631 RAM image header, payload and appended device tree."""
+"""Check E2631 RAM and native upgrade images, including flash permissions."""
 
 import argparse
 import struct
 import subprocess
 import tempfile
+import tarfile
 import zlib
 from pathlib import Path
 
 
-def validate(path):
-    image = path.read_bytes()
+def validate_uimage(image, address, writable):
     if len(image) < 64:
         raise ValueError("truncated uImage header")
     header = image[:64]
@@ -23,8 +23,8 @@ def validate(path):
         raise ValueError("uImage header CRC mismatch")
     if zlib.crc32(payload) != data_crc:
         raise ValueError("uImage payload CRC mismatch")
-    if (load, entry) != (0x48008000, 0x48008000) or header[28:32] != bytes((5, 2, 2, 0)):
-        raise ValueError("unexpected RAM load address or image type")
+    if (load, entry) != (address, address) or header[28:32] != bytes((5, 2, 2, 0)):
+        raise ValueError("unexpected uImage load address or image type")
     if payload[36:40] != bytes.fromhex("18286f01"):
         raise ValueError("payload does not contain an ARM zImage")
 
@@ -43,8 +43,48 @@ def validate(path):
             result = subprocess.run(["fdtget", str(dtb), "/", "compatible"],
                                     capture_output=True, text=True, check=False)
             if result.returncode == 0 and result.stdout.split() == ["zte,zxhn-e2631", "zte,zx279128s"]:
+                paths = ["/"]
+                found = {}
+                while paths:
+                    node = paths.pop()
+                    children = subprocess.check_output(["fdtget", "-l", str(dtb), node],
+                                                       text=True).split()
+                    paths.extend(f"{node.rstrip('/')}/{child}" for child in children)
+                    if not node.endswith("/partitions"):
+                        continue
+                    for child in children:
+                        part = f"{node}/{child}"
+                        label = subprocess.check_output(["fdtget", str(dtb), part, "label"],
+                                                        text=True).strip()
+                        properties = subprocess.check_output(["fdtget", "-p", str(dtb), part],
+                                                             text=True).split()
+                        found[label] = "read-only" in properties
+                writable_windows = {"slot0", "slot1", "rootfs", "userdata"} if writable else set()
+                if not {"slot0", "slot1", "rootfs", "userdata", "wifi", "bootloader",
+                        "tag", "slot1-header", "usercfg", "defcfg"}.issubset(found):
+                    raise ValueError("incomplete E2631 partition layout")
+                if {name for name, readonly in found.items() if not readonly} != writable_windows:
+                    raise ValueError("unexpected writable E2631 partitions")
                 return
     raise ValueError("missing appended E2631 DTB")
+
+
+def validate(path):
+    if path.suffix != ".tar":
+        validate_uimage(path.read_bytes(), 0x48008000, False)
+        return
+
+    prefix = "sysupgrade-zte_zxhn-e2631"
+    with tarfile.open(path, "r:") as archive:
+        kernel = archive.getmember(f"{prefix}/kernel")
+        rootfs = archive.getmember(f"{prefix}/root")
+        if not kernel.isfile() or kernel.size > 4 * 1024**2 - 32:
+            raise ValueError("slot kernel exceeds the E2631 kernel window")
+        if not rootfs.isfile() or rootfs.size > 17 * 1024**2 - 128 * 1024:
+            raise ValueError("slot rootfs leaves insufficient internal overlay")
+        if archive.extractfile(rootfs).read(4) != b"hsqs":
+            raise ValueError("slot rootfs is not SquashFS")
+        validate_uimage(archive.extractfile(kernel).read(), 0x40008000, True)
 
 
 if __name__ == "__main__":
@@ -53,6 +93,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         validate(args.image)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{args.image}: {error}\n")
-    print(f"{args.image}: E2631 RAM image format, CRCs and DTB passed")
+    print(f"{args.image}: E2631 image format, CRCs and partition permissions passed")

@@ -20,8 +20,8 @@
   分支。板级设备树用独立的 uImage 配方附加到 SoC 内核。
 - 默认是 ARM Cortex-A9 软浮点 ABI，在新内核下重新编译工具和驱动。
 - 片上 SPI-NAND、FORESEE/SkyHigh、并行 Denali 是分开的验收项。
-  当前 RAM 诊断版的设备树将闪存窗口设为只读。47 MiB 数据恢复
-  以及持久化路径随独立的真机验收放行。
+  RAM 诊断版的设备树将闪存窗口设为只读。持久化产物单独使用
+  可写槽位和 userdata 的设备树，刷写和恢复等待真机验收。
 
 版本名沿用 ZWRT 的 25.12-SNAPSHOT 和 Git 构建号。E2631 通过
 设备 profile 及镜像文件名末尾的机型标识辨认。
@@ -65,7 +65,17 @@ packages_file，或用 add_packages 和 remove_packages 调整默认集合。
 
 ## 验收
 
-scripts/check-e2631-ram-image.py 核对 RAM 镜像的头、校验值及 E2631
-DTB。scripts/check-e2631-slot-fit.py 核对未来持久化组件的 4 MiB 内核
-预算和内置 overlay 余量。Linux 7.3.10 成功链接和可在真机内存启动
-属于两个不同的验收阶段。完成真机启动前，当前配方只交付内存测试件。
+构建同时产出 initramfs.uImage 和 squashfs-sysupgrade.tar。
+scripts/check-e2631-ram-image.py 检查 uImage、DTB、闪存分区权限
+及持久化镜像预算。RAM 镜像用来做有线、路由、无线和只读 NAND
+验证。sysupgrade.tar 用于已经运行兼容 E2631 槽位工具的系统。
+
+当前持久化配方使用 OP 既有 28 MiB 双槽几何。内核区 4 MiB，
+rootfs 区 17 MiB，47 MiB userdata 独立。升级保护对侧完整原厂槽。
+切换基座时从干净的内部 overlay 开始。自动初始化只采用空白
+userdata，已有数据可在单独核对后迁移。兼容 OP 的迁移入口待
+现有 OP 样机完成只读预检后验证。
+
+2.4 GHz 的速率和延迟、切回原厂及 ZMesh 已接入，放在独立验收轮。
+本轮重点是启动、路由、无线基本功能、刷入与 ZWRT 原地升级、
+内置和扩展存储。每份候选按提交、镜像哈希和实际覆盖记录。

@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+
+#include "zx279128s-zte-zxhn-e2631.dts"
+
+/*
+ * The running slot and its JFFS2 tail are writable in a persistent boot.
+ * The RAM image uses the board DTS above, including its read-only windows.
+ */
+&slot0 {
+	/delete-property/ read-only;
+};
+
+&slot1 {
+	/delete-property/ read-only;
+};
+
+&slot_rootfs {
+	/delete-property/ read-only;
+};
+
+&slot_userdata {
+	/delete-property/ read-only;
+};

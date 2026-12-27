@@ -553,19 +553,19 @@
 			 * e2631-fwslot preserves these offsets and can skip marked
 			 * blocks outside the checked payload and version header.
 			 */
-			partition@700000 {
+			slot0: partition@700000 {
 				label = "slot0";
 				reg = <0x00700000 0x01c00000>;
 				read-only;
 			};
 
-			partition@2300000 {
+			slot1: partition@2300000 {
 				label = "slot1";
 				reg = <0x02300000 0x01c00000>;
 				read-only;
 			};
 
-			partition@2700000 {
+			slot_rootfs: partition@2700000 {
 				/* squashfs at its start, overlay after it: see above */
 				label = "rootfs";
 				reg = <0x02700000 0x01100000>;
@@ -592,7 +592,7 @@
 			 * /etc/init.d/e2631-userdata only lets a volume that
 			 * already carries a UBIFS superblock take over.
 			 */
-			partition@3f00000 {
+			slot_userdata: partition@3f00000 {
 				label = "userdata";
 				reg = <0x03f00000 0x02f00000>;
 				read-only;

@@ -1,8 +1,4 @@
-# E2631 platform behaviour switches.
-#
-# storage:
-#   autoadopt - initialize and activate eligible userdata during boot.
-#   Use e2631-userdata-init and e2631-userdata activate for manual setup.
-
 config storage 'storage'
-	option autoadopt '0'
+	# Adopt a blank E2631 userdata partition. Existing filesystems require
+	# a matching ZWRT ownership marker before they can be used as extroot.
+	option autoadopt '1'

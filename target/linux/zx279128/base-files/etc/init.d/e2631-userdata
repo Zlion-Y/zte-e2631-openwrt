@@ -1,26 +1,7 @@
 #!/bin/sh /etc/rc.common
-# Extroot activation gate for the 47 MiB userdata partition.
-#
-# Extroot activation:
-#   - activate verifies an attached UBIFS volume and copies the internal upper
-#     directory when the destination is empty.
-#   - autoadopt=1 also runs these steps for a populated internal overlay.
-#
-# The ROM fstab ships with the extroot mount DISABLED, because a read-write
-# mount of an unformatted UBI volume would auto-format it (UBIFS
-# create_default_filesystem).  This script is the one place that ever flips
-# the mount on, after it reads the entire upper directory with data CRC checks.
-#
-#   gate (this script, after mount_root done): initialize, migrate, enable;
-#   next boot 79_e2631_userdata   attaches the UBI device in preinit and
-#                                 block mounts the volume as /overlay.
-#
-# USE_PROCD is deliberately UNSET here: rc.common only tests [ -n "$USE_PROCD" ],
-# so writing the value 0 still counts as "set", switches into the procd branch
-# and replaces start() with a wrapper that does nothing (this script never opens
-# a procd instance) - the gate silently never ran. Unset = start() runs.
+# Provision blank userdata and activate a volume initialized by this firmware.
+# Existing OP UBIFS volumes are left for explicit data migration.
 
-# S95done can switch the first boot from tmpfs to the internal JFFS2 overlay.
 START=96
 EXTRA_COMMANDS="activate"
 EXTRA_HELP="	activate	Verify and enable attached userdata for the next boot"
@@ -68,6 +49,10 @@ migrate_and_enable() (
 	' EXIT
 	mnt=$(mktemp -d /tmp/e2631-adopt.XXXXXX) || exit 1
 	mount -t ubifs -o ro,chk_data_crc "$dev" "$mnt" || exit 1
+	[ "$(cat "$mnt/.e2631-extroot" 2>/dev/null)" = e2631-zwrt-overlay-v1 ] || {
+		echo "e2631-userdata: existing userdata is not a ZWRT extroot" >&2
+		exit 1
+	}
 	if [ -d /overlay/upper ] && [ ! -e "$mnt/upper" ]; then
 		umount "$mnt" || exit 1
 		mount -t ubifs -o chk_data_crc "$dev" "$mnt" || exit 1
@@ -88,7 +73,12 @@ migrate_and_enable() (
 	umount "$mnt" || exit 1
 	rmdir "$mnt" || exit 1
 	mnt=""
-	uci set fstab.e2631_extroot.options='rw,chk_data_crc' &&
+	[ -e /etc/config/fstab ] || : >/etc/config/fstab
+	uci set fstab.e2631_extroot=mount &&
+		uci set fstab.e2631_extroot.device='/dev/ubi0_0' &&
+		uci set fstab.e2631_extroot.target='/overlay' &&
+		uci set fstab.e2631_extroot.fstype='ubifs' &&
+		uci set fstab.e2631_extroot.options='rw,chk_data_crc' &&
 		uci set fstab.e2631_extroot.enabled='1' && uci commit fstab || exit 1
 	echo "e2631-userdata: extroot enabled - /overlay moves to the 47 MiB volume on the NEXT boot" > /dev/kmsg
 )
@@ -102,5 +92,15 @@ activate() {
 }
 
 start() {
-	return 0
+	active && return 0
+	grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts || return 0
+	[ "$(uci -q get fstab.e2631_extroot.enabled)" != 1 ] || return 0
+	autoadopt || return 0
+	[ "$(e2631-fwslot userdata-state)" = blank ] || return 0
+
+	/sbin/e2631-userdata-init --auto >/dev/kmsg 2>&1 || return 1
+	activate
+	local result=$?
+	ubidetach -d 0
+	return "$result"
 }

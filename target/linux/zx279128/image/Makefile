@@ -22,6 +22,10 @@ define Build/uImage-ramboot
 	mv $@.new $@
 endef
 
+define Build/append-e2631-ram-dtb
+	cat $(KDIR)/image-zx279128s-zte-zxhn-e2631.dtb >> $@
+endef
+
 define Device/Default
   PROFILES := Default
   DEVICE_VENDOR := ZTE

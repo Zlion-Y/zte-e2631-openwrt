@@ -120,8 +120,9 @@ jobs:
             images=("$target_dir"/*zte_zxhn-e2631*initramfs.uImage)
             [[ "${#images[@]}" -eq 1 ]]
             python3 scripts/check-e2631-ram-image.py "${images[0]}"
-            persistent=("$target_dir"/*zte_zxhn-e2631*sysupgrade*)
-            [[ "${#persistent[@]}" -eq 0 ]]
+            persistent=("$target_dir"/*zte_zxhn-e2631*sysupgrade.tar)
+            [[ "${#persistent[@]}" -eq 1 ]]
+            python3 scripts/check-e2631-ram-image.py "${persistent[0]}"
           fi
           mkdir -p artifact/firmware artifact/packages
           find "$target_dir" -maxdepth 1 -type f -exec cp -t artifact/firmware {} +
