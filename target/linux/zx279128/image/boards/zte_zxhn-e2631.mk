@@ -1,9 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+# Load the uImage at 0x42800000 to enter its handoff code in place. The
+# zImage then decompresses at 0x40008000 and the kernel maps both DDR halves.
+define Build/e2631-ram-uimage
+	$(TARGET_CC) -march=armv7-a -marm -c $(CURDIR)/e2631-ram-handoff.S -o $@.handoff.o
+	$(TARGET_CROSS)objcopy -j .text -O binary $@.handoff.o $@.handoff
+	cat $@.handoff $@ > $@.payload
+	$(if $(UIMAGE_TIME),SOURCE_DATE_EPOCH="$(UIMAGE_TIME)") \
+	mkimage -A $(LINUX_KARCH) -O linux -T kernel -C none \
+		-a 0x42800040 -e 0x42800040 \
+		-n '$(call toupper,$(LINUX_KARCH)) $(VERSION_DIST) Linux-$(LINUX_VERSION)' \
+		-d $@.payload $@
+	rm -f $@.handoff.o $@.handoff $@.payload
+endef
+
 define Device/zte_zxhn-e2631
   DEVICE_MODEL := ZXHN E2631
   DEVICE_DTS := zx279128s-zte-zxhn-e2631-slot zx279128s-zte-zxhn-e2631
-  KERNEL_INITRAMFS := kernel-bin | append-e2631-ram-dtb | uImage-ramboot
+  KERNEL_INITRAMFS := kernel-bin | append-e2631-ram-dtb | e2631-ram-uimage
   SUPPORTED_DEVICES := zte,zxhn-e2631
   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware wireless-regdb \
 	kmod-nft-offload ubi-utils block-mount xz-utils tar e2631-fwslot \

@@ -68,7 +68,10 @@ packages_file，或用 add_packages 和 remove_packages 调整默认集合。
 构建同时产出 initramfs.uImage 和 squashfs-sysupgrade.tar。
 scripts/check-e2631-ram-image.py 检查 uImage、DTB、闪存分区权限
 及持久化镜像预算。RAM 镜像用来做有线、路由、无线和只读 NAND
-验证。sysupgrade.tar 用于已经运行兼容 E2631 槽位工具的系统。
+验证。U-Boot 用 TFTP 将 initramfs.uImage 下载到 0x42800000，
+随后在同一地址执行 bootm。镜像在解压前停止 U-Boot 留下的以太网
+DMA，然后从 0x40008000 启动 Linux，保留完整的 256 MiB DDR
+地址范围。sysupgrade.tar 用于已经运行兼容 E2631 槽位工具的系统。
 
 当前持久化配方使用 OP 既有 28 MiB 双槽几何。内核区 4 MiB，
 rootfs 区 17 MiB，47 MiB userdata 独立。升级保护对侧完整原厂槽。

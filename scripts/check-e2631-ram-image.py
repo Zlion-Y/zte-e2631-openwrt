@@ -25,7 +25,12 @@ def validate_uimage(image, address, writable):
         raise ValueError("uImage payload CRC mismatch")
     if (load, entry) != (address, address) or header[28:32] != bytes((5, 2, 2, 0)):
         raise ValueError("unexpected uImage load address or image type")
-    if payload[36:40] != bytes.fromhex("18286f01"):
+    zimage_offset = 0 if writable else 64
+    if not writable and payload[:24] != bytes.fromhex(
+        "083000e3 003249e3 00c0a0e3 00c083e5 4ff07ff5 090000ea"
+    ):
+        raise ValueError("missing E2631 Ethernet reset handoff")
+    if payload[zimage_offset + 36:zimage_offset + 40] != bytes.fromhex("18286f01"):
         raise ValueError("payload does not contain an ARM zImage")
 
     end = len(payload)
@@ -71,7 +76,7 @@ def validate_uimage(image, address, writable):
 
 def validate(path):
     if path.suffix != ".tar":
-        validate_uimage(path.read_bytes(), 0x48008000, False)
+        validate_uimage(path.read_bytes(), 0x42800040, False)
         return
 
     prefix = "sysupgrade-zte_zxhn-e2631"
