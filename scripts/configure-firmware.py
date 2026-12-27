@@ -98,7 +98,7 @@ def main():
         if match:
             packages[match[1]] = match[2]
     required = {"kmod-mt7915e", "kmod-mt7916-firmware", "e2631-fwslot",
-                "luci-app-e2631-stock"} if (
+                "luci-app-e2631-stock", "tar"} if (
         board == "zx279128_generic" and args.profile == "zte_zxhn-e2631"
     ) else set()
     missing = sorted(name for name in required if packages.get(name) != "y")
