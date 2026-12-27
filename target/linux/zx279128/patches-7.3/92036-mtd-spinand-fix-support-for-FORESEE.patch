@@ -1,0 +1,15 @@
+Ported from E2631 OP kernel patch 036-mtd-spinand-fix-support-for-FORESEE.patch.
+
+--- a/drivers/mtd/nand/spi/foresee.c
++++ b/drivers/mtd/nand/spi/foresee.c
+@@ -27,8 +27,8 @@
+ 		SPINAND_PROG_LOAD_1S_1S_1S_OP(true, 0, NULL, 0));
+ 
+ static SPINAND_OP_VARIANTS(update_cache_variants,
+-		SPINAND_PROG_LOAD_1S_1S_4S_OP(false, 0, NULL, 0),
+-		SPINAND_PROG_LOAD_1S_1S_1S_OP(false, 0, NULL, 0));
++		SPINAND_PROG_LOAD_1S_1S_4S_OP(true, 0, NULL, 0),
++		SPINAND_PROG_LOAD_1S_1S_1S_OP(true, 0, NULL, 0));
+ 
+ static int f35sqa002g_ooblayout_ecc(struct mtd_info *mtd, int section,
+ 				    struct mtd_oob_region *region)

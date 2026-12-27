@@ -1,0 +1,175 @@
+#!/bin/sh
+# Initialize the userdata UBI/UBIFS volume.
+#
+#   e2631-userdata-init --plan    check the partition geometry
+#   e2631-userdata-init --auto    provision blank space or an empty UBI device
+#   e2631-userdata-init --rebuild    qualify every block and rebuild offline
+#
+# Automatic setup formats blank space. Rebuild requires a writable internal
+# overlay and per-run confirmation. Activation migrates the internal settings.
+#
+# Guard lineage: the checks and staged-abort structure come from tigaotg's
+# PR#1 prototype (nine isolated mock tests); this version resolves the
+# partition by name instead of a hardcoded mtd10/49283072.
+
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /lib/functions/e2631-userdata.sh
+
+FATAL="REFUSE:"
+die() { echo "$FATAL $*"; exit 1; }
+die_noformat() { echo "$FATAL $* (nothing was written)"; exit 1; }
+
+MODE=${1:-}
+case "$MODE" in
+	--plan|--auto|--rebuild) ;;
+	*) die "usage: $0 --plan | --rebuild" ;;
+esac
+
+if [ "$(id -u)" != 0 ]; then die "must run as root"; fi
+if [ "$MODE" = --auto ] && ! grep -Eqs ' /(rom)? squashfs ' /proc/mounts; then
+	die_noformat "automatic initialization requires a flash-backed OpenWrt boot"
+fi
+if [ "$MODE" = --rebuild ] &&
+   ! grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts; then
+	die_noformat "rebuild requires a writable internal JFFS2 overlay"
+fi
+
+# 1. the partition, by name
+idx=""
+for d in /sys/class/mtd/mtd[0-9]*; do
+	[ -r "$d/name" ] || continue
+	if [ "$(cat "$d/name")" = "userdata" ]; then idx=${d##*/mtd}; break; fi
+done
+[ -n "$idx" ] || die_noformat "no partition named userdata"
+
+base=/sys/class/mtd/mtd$idx
+off=$(cat "$base/offset") || die_noformat "cannot read $base/offset"
+size=$(cat "$base/size") || die_noformat "cannot read $base/size"
+
+# 2. it must be the 47 MiB window directly behind both image slots
+[ "$off" -eq $((0x3f00000)) ] || die_noformat "mtd$idx starts at $off, expected 0x3f00000"
+[ "$size" -eq $((0x2f00000)) ] || die_noformat "mtd$idx size is $size, expected 47 MiB"
+
+if [ "$MODE" != "--plan" ]; then
+	lock=/tmp/e2631-userdata-init.lock
+	mkdir "$lock" 2>/dev/null || die_noformat "another userdata operation is running"
+	trap 'rmdir "$lock"' EXIT
+fi
+
+# 3. not mounted, and no UBI currently attached to it
+grep -Eqs "^/dev/mtd(block)?$idx " /proc/mounts && die_noformat "mtd$idx is mounted"
+detach_index=""
+for u in /sys/class/ubi/ubi[0-9]*; do
+	[ -r "$u/mtd_num" ] || continue
+	if [ "$(cat "$u/mtd_num")" = "$idx" ]; then
+		[ "$MODE" = --rebuild ] ||
+			die_noformat "UBI $(basename "$u") is already attached to mtd$idx"
+		detach_index=${u##*/ubi}
+	fi
+done
+
+# 4. the block device exists
+e2631_create_devnode "/dev/mtd$idx" c "$base/dev" || die_noformat "no /dev/mtd$idx node"
+
+# 5. Only the explicit rebuild may erase existing data.
+[ "$MODE" != "--plan" ] || { echo "PLAN: verified mtd$idx is the 47 MiB userdata partition"; exit 0; }
+format=1
+e2631_create_devnode /dev/ubi_ctrl c /sys/class/misc/ubi_ctrl/dev || die_noformat "no UBI control node"
+if [ "$MODE" = --auto ]; then
+	state=$(e2631-fwslot userdata-state) || die_noformat "cannot inspect mtd$idx"
+	case "$state" in
+		blank) ;;
+		ubi) format=0 ;;
+		*) die_noformat "cannot automatically initialize userdata ($state)" ;;
+	esac
+else
+	[ ! -r /sys/class/ubi/ubi0/mtd_num ] || [ "$detach_index" = 0 ] ||
+		die_noformat "UBI device 0 belongs to another partition"
+	[ -t 0 ] || die_noformat "run --rebuild in an interactive SSH terminal"
+	printf 'All 47 MiB userdata files will be lost and all blocks retested. Type ERASE_USERDATA_PARTITION to proceed: '
+	read -r answer && [ "$answer" = ERASE_USERDATA_PARTITION ] ||
+		die_noformat "interactive confirmation not given"
+	[ -z "$detach_index" ] || ubidetach -d "$detach_index" ||
+		die_noformat "could not detach userdata; check for mounted volumes"
+	# A restart during the scan must use the internal overlay. Only successful
+	# activation reenables extroot in its fstab.
+	if ! uci set e2631.storage.autoadopt=0 || ! uci commit e2631 ||
+	   ! uci set fstab.e2631_extroot.enabled=0 || ! uci commit fstab || ! sync; then
+		die_noformat "could not persist the internal overlay policy"
+	fi
+	trap 'exit 1' HUP INT TERM
+	skipped=$(/usr/libexec/e2631-userdata-qualify "/dev/mtd$idx") ||
+		die "userdata qualification did not finish safely; extroot remains disabled"
+	# Each passing block already has verified erased data and OOB. Attaching
+	# the blank partition creates UBI's layout without a second ubiformat pass.
+	format=0
+fi
+
+if [ "$format" = 1 ]; then
+	echo "APPLY: ubiformat /dev/mtd$idx -y -q"
+	ubiformat "/dev/mtd$idx" -y -q || die "ubiformat failed; userdata may be partially formatted"
+fi
+echo "APPLY: ubiattach -d 0 /dev/ubi_ctrl -m $idx"
+ubiattach -d 0 /dev/ubi_ctrl -m "$idx" || die "cannot attach userdata UBI"
+attached=1
+mnt=""
+cleanup() {
+	if [ -n "$mnt" ]; then
+		umount "$mnt" 2>/dev/null
+		rmdir "$mnt" 2>/dev/null
+	fi
+	[ "$attached" = 0 ] || ubidetach -d 0 2>/dev/null
+	rmdir "$lock"
+}
+trap cleanup EXIT
+[ "$(cat /sys/class/ubi/ubi0/mtd_num)" = "$idx" ] || die "UBI0 mapped to an unexpected MTD"
+e2631_create_devnode /dev/ubi0 c /sys/class/ubi/ubi0/dev || die "no UBI0 node"
+volumes=$(cat /sys/class/ubi/ubi0/volumes_count) || die "cannot read UBI0 volume count"
+if [ "$MODE" = --rebuild ] && [ "$volumes" != 0 ]; then
+	die "unexpected volumes after qualification"
+fi
+if [ "$volumes" != 0 ]; then
+	if [ "$format" = 0 ] && [ "$(cat /sys/class/ubi/ubi0_0/name 2>/dev/null)" = userdata ] &&
+	   e2631_create_devnode /dev/ubi0_0 c /sys/class/ubi/ubi0_0/dev &&
+	   [ "$(dd if=/dev/ubi0_0 bs=4 count=1 2>/dev/null | md5sum | cut -c1-32)" = 570471baa3a367a44fa9baef107a7216 ]; then
+		attached=0
+		exit 0
+	fi
+	die "UBI already contains volumes without a verified userdata filesystem"
+fi
+echo "APPLY: ubimkvol /dev/ubi0 -n 0 -N userdata -m"
+ubimkvol /dev/ubi0 -n 0 -N userdata -m || die "cannot create the userdata volume"
+e2631_create_devnode /dev/ubi0_0 c /sys/class/ubi/ubi0_0/dev || die "no userdata volume node"
+
+# Only mount a volume we just created. UBIFS writes its superblock on the
+# first read-write mount of an empty volume.
+mnt=$(mktemp -d /tmp/e2631-udfmt.XXXXXX) || die "cannot create a temporary mountpoint"
+echo "APPLY: mount -t ubifs /dev/ubi0_0 $mnt  (creates the filesystem)"
+mount -t ubifs -o chk_data_crc /dev/ubi0_0 "$mnt" || die "cannot initialize UBIFS on the new userdata volume"
+umount "$mnt" || die "cannot unmount the initialized volume"
+rmdir "$mnt"
+mnt=""
+
+if [ "$(dd if=/dev/ubi0_0 bs=4 count=1 2>/dev/null | md5sum | cut -c1-32)" != "570471baa3a367a44fa9baef107a7216" ]; then
+	die "volume formatted but the UBIFS superblock could not be read back"
+fi
+if [ "$MODE" = --rebuild ]; then
+	[ "$(cat /sys/class/ubi/ubi0/bad_peb_count)" = "$skipped" ] ||
+		die "UBI detected a different bad-block count; extroot remains disabled"
+	# An attached userdata volume prevents a competing rebuild while activate
+	# takes the same lock to migrate and verify the internal overlay.
+	rmdir "$lock" || die "could not release the userdata lock"
+	trap '[ "$attached" = 0 ] || ubidetach -d 0 2>/dev/null' EXIT
+	/etc/init.d/e2631-userdata activate || die "extroot activation failed; staying on internal JFFS2"
+	attached=0
+	echo "DONE: userdata rebuilt and verified ($skipped blocks excluded). Reboot to use the new UBIFS overlay."
+	exit 0
+fi
+attached=0
+
+cat <<EOF
+DONE: the 47 MiB userdata partition is formatted and its UBIFS verified.
+      To migrate the settings and enable extroot, run
+      /etc/init.d/e2631-userdata activate before rebooting.
+EOF

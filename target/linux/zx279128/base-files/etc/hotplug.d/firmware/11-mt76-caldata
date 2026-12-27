@@ -1,0 +1,23 @@
+#!/bin/sh
+
+[ "$FIRMWARE" = mediatek/mt7916_eeprom.bin ] || exit 0
+[ "$(board_name)" = zte,zxhn-e2631 ] || exit 0
+[ -e "/lib/firmware/$FIRMWARE" ] && exit 0
+
+. /lib/functions/caldata.sh
+
+part=$(find_mtd_part wifi)
+[ -n "$part" ] || caldata_die "no MTD device found for partition wifi"
+dir=$(mktemp -d /tmp/e2631-caldata.XXXXXX) || exit 1
+mounted=0
+cleanup() {
+	[ "$mounted" = 0 ] || umount "$dir"
+	rmdir "$dir"
+}
+trap cleanup EXIT
+
+mount -t jffs2 -o ro "$part" "$dir" || caldata_die "cannot mount wifi read-only"
+mounted=1
+id=$(hexdump -v -n 2 -e '2/1 "%02x"' "$dir/caldata" 2>/dev/null)
+[ "$id" = 1679 ] || caldata_die "invalid MT7916 calibration chip ID: $id"
+caldata_from_file "$dir/caldata" 0x0 0x30000

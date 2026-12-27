@@ -1,0 +1,9 @@
+#!/bin/sh
+# The upstream repository has no package index for this custom target.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = zte,zxhn-e2631 ] || exit 0
+feeds=/etc/apk/repositories.d/distfeeds.list
+[ -f "$feeds" ] || exit 0
+sed -i '/^https:\/\/downloads\.openwrt\.org\/snapshots\/targets\/zx279128\/generic\/packages\/packages\.adb$/d' "$feeds"

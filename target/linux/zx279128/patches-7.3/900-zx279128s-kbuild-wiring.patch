@@ -98,9 +98,9 @@ index b95c2fc7d..60493c85c 100644
 +	select NET_SWITCHDEV
 +	select PAGE_POOL
 +	help
-+	  Ethernet driver for the ZX279128S PPE engine and its integrated three
-+	  port GE switch.  It is phylink based and does not use DSA: the three
-+	  ports share one MDIO bus and one PPE datapath.
++	  Ethernet driver for the ZX279128S PPE engine and its integrated
++	  GE switch. It is phylink based and reads port topology and PHY
++	  connections from the device tree.
 +
  endif # NET_VENDOR_ZTE
 diff --git a/drivers/net/ethernet/zte/Makefile b/drivers/net/ethernet/zte/Makefile
@@ -112,7 +112,7 @@ index cd9929b61..7de5604f4 100644
  
  obj-$(CONFIG_DINGHAI) += dinghai/
 +obj-$(CONFIG_ZX279128S_ETH) += zx279128s-eth.o
-+zx279128s-eth-y := zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o
++zx279128s-eth-y := zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o zx279128s-idm.o
 diff --git a/drivers/net/mdio/Kconfig b/drivers/net/mdio/Kconfig
 index a05229838..978957642 100644
 --- a/drivers/net/mdio/Kconfig
@@ -126,8 +126,8 @@ index a05229838..978957642 100644
 +	tristate "ZTE ZX279128S MDIO bus"
 +	depends on ARCH_ZTE || COMPILE_TEST
 +	help
-+	  MDIO bus of the ZX279128S, used to reach the three integrated GE PHYs
-+	  and the optional external PHY behind the switch.
++	  MDIO bus of the ZX279128S, used to access integrated and external
++	  Ethernet PHYs described by the device tree.
 +
  endmenu
 diff --git a/drivers/net/mdio/Makefile b/drivers/net/mdio/Makefile
@@ -156,8 +156,8 @@ index dcfbe7e22..9ab2a63fa 100644
 +	select MFD_SYSCON
 +	help
 +	  Say Y here to enable the two DesignWare based PCIe root complexes of
-+	  the ZX279128S.  Domain 0 hosts the MT7613BE (5 GHz) and domain 1 the
-+	  MT7603E (2.4 GHz) of the reference board.
++	  the ZX279128S. Board-specific reset, GPIO and PHY wiring comes from
++	  the device tree.
 +
  endmenu
 diff --git a/drivers/pci/controller/dwc/Makefile b/drivers/pci/controller/dwc/Makefile

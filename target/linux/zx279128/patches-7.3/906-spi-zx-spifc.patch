@@ -15,7 +15,7 @@ index a0f37e2df..0983b14af 100644
 +	help
 +	  This enables support for the SPI flash controller found on ZTE ZX
 +	  family SoCs (ZX297520V3, ZX279128S, etc.), through which they reach
-+	  boot flash (such as SPI NAND on the ZTE ZXHN Z500).
++	  boot flash such as SPI NAND.
 +	  This controller operates flash transactions through a hardware FIFO
 +	  or optional DMA engine.
 +	  This driver does not support generic SPI. It only implements the

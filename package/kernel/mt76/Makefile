@@ -1,16 +1,16 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=9
+PKG_RELEASE:=2
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
 
 PKG_SOURCE_URL:=https://github.com/openwrt/mt76
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_DATE:=2026-09-01
-PKG_SOURCE_VERSION:=be5ce7910521492d4a2e4ce7ee3843680a46c047
-PKG_MIRROR_HASH:=d1d0f7588c5b9ceafcac341ce19dd206ed9ec106847e672ab77e48bacb57f81a
+PKG_SOURCE_DATE:=2026-10-08
+PKG_SOURCE_VERSION:=467ae2e3f190baf737e15e318906da0dc7d0ab91
+PKG_MIRROR_HASH:=2456aeba71bcda19445d539c11f165ab79f5c253345e0c6f6b3b506de01c0fdb
 
 PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
 PKG_USE_NINJA:=0
@@ -187,7 +187,7 @@ endef
 define KernelPackage/mt7622-firmware
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7622 firmware
-  DEPENDS+=+kmod-mt7615e
+  DEPENDS+=@TARGET_mediatek_mt7622 +kmod-mt7615e
 endef
 
 define KernelPackage/mt7663-firmware-ap
@@ -235,12 +235,9 @@ endef
 define KernelPackage/mt7915e
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7915e wireless driver
-  DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +kmod-thermal +@DRIVER_11AX_SUPPORT +@KERNEL_RELAY +TARGET_zte:kmod-zte-npu
+  DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +kmod-thermal +@DRIVER_11AX_SUPPORT +@KERNEL_RELAY
   FILES:= $(PKG_BUILD_DIR)/mt7915/mt7915e.ko
-  AUTOLOAD:=$(call AutoProbe,mt7915e)
-ifneq ($(CONFIG_TARGET_mediatek_filogic)$(CONFIG_TARGET_mediatek_mt7622),)
-  MODPARAMS.mt7915e:=wed_enable=Y
-endif
+  AUTOLOAD:=$(if $(CONFIG_TARGET_zx279128_DEVICE_zte_zxhn-e2631),,$(call AutoProbe,mt7915e))
 endef
 
 define KernelPackage/mt7916-firmware
@@ -291,7 +288,7 @@ define KernelPackage/mt7921-common
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7921 wireless driver common code
   HIDDEN:=1
-  DEPENDS+=+kmod-mt792x-common +kmod-mt7921-firmware +kmod-mt7922-firmware +@DRIVER_11AX_SUPPORT +kmod-hwmon-core
+  DEPENDS+=+kmod-mt792x-common +kmod-mt7921-firmware +@DRIVER_11AX_SUPPORT +kmod-hwmon-core
   FILES:= $(PKG_BUILD_DIR)/mt7921/mt7921-common.ko
 endef
 
@@ -323,7 +320,7 @@ define KernelPackage/mt7996e
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7996E wireless driver
   DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +@DRIVER_11AX_SUPPORT \
-	   +@KERNEL_RELAY +@DRIVER_11BE_SUPPORT +TARGET_zte:kmod-zte-npu
+  	   +@KERNEL_RELAY +@DRIVER_11BE_SUPPORT
   FILES:= $(PKG_BUILD_DIR)/mt7996/mt7996e.ko
   AUTOLOAD:=$(call AutoProbe,mt7996e)
 endef
@@ -411,10 +408,7 @@ NOSTDINC_FLAGS := \
 	-I$(STAGING_DIR)/usr/include/mac80211/uapi \
 	-I$(STAGING_DIR)/usr/include/mac80211 \
 	-include backport/autoconf.h \
-	-include backport/backport.h \
-	-DCONFIG_MT76_LEDS
-
-PKG_MAKE_FLAGS += CONFIG_MT76_LEDS=y
+	-include backport/backport.h
 
 ifdef CONFIG_PACKAGE_MAC80211_MESH
   NOSTDINC_FLAGS += -DCONFIG_MAC80211_MESH
@@ -486,10 +480,6 @@ ifdef CONFIG_PACKAGE_kmod-mt7915e
     PKG_MAKE_FLAGS += CONFIG_MT798X_WMAC=y
     NOSTDINC_FLAGS += -DCONFIG_MT798X_WMAC
   endif
-  ifdef CONFIG_TARGET_zte
-    PKG_MAKE_FLAGS += CONFIG_MT7915_ZTE_WOE=y
-    NOSTDINC_FLAGS += -DCONFIG_MT7915_ZTE_WOE
-  endif
 endif
 ifdef CONFIG_PACKAGE_kmod-mt792x-common
   PKG_MAKE_FLAGS += CONFIG_MT792x_LIB=m
@@ -516,11 +506,6 @@ ifdef CONFIG_PACKAGE_kmod-mt7996e
     PKG_MAKE_FLAGS += CONFIG_MT7996_NPU=y
     NOSTDINC_FLAGS += -DCONFIG_MT76_NPU
     NOSTDINC_FLAGS += -DCONFIG_MT7996_NPU
-  endif
-  # ZX279133 WOE adapter; the driver Makefile adds the -D flags only when the
-  # kernel has CONFIG_ZTE_ZX279133_ETH.
-  ifdef CONFIG_TARGET_zte
-    PKG_MAKE_FLAGS += CONFIG_MT7996_ZTE_WOE=y
   endif
 endif
 ifdef CONFIG_PACKAGE_kmod-mt7925-common

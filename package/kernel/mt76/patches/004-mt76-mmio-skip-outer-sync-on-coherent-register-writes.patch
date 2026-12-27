@@ -1,0 +1,84 @@
+From 26f71814ba4c67790279ea3656d12a4ce2a76f86 Mon Sep 17 00:00:00 2001
+From: Sheldon Qi <3365420+xdqi@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:08:04 +0800
+Subject: [PATCH 2/2] mt76: mmio: no outer_sync on register writes of
+ cache-coherent devices
+
+---
+ mmio.c | 45 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/mmio.c b/mmio.c
+index 95c6fe2..1b387c7 100644
+--- a/mmio.c
++++ b/mmio.c
+@@ -23,6 +23,31 @@ static void mt76_mmio_wr(struct mt76_dev *dev, u32 offset, u32 val)
+ 	writel(val, dev->mmio.regs + offset);
+ }
+ 
++#ifdef CONFIG_OUTER_CACHE_SYNC
++/*
++ * On ARM with an outer cache, writel() is dsb + outer_sync() + the store.
++ * The outer_sync() drains the L2 controller so that descriptors written to
++ * non-cacheable memory reach DRAM before the device is told about them; on
++ * SoCs that serialize L2C maintenance with device reads
++ * (CONFIG_CACHE_L2X0_IO_LOCK, ZX279128S) it also takes a global lock on
++ * every register write. A cache-coherent device (e.g. behind the A9 ACP)
++ * reads descriptors through the caches, so ordering the stores is enough.
++ */
++static void mt76_mmio_wr_coherent(struct mt76_dev *dev, u32 offset, u32 val)
++{
++	trace_reg_wr(dev, offset, val);
++	dsb(st);
++	writel_relaxed(val, dev->mmio.regs + offset);
++}
++
++static u32 mt76_mmio_rmw_coherent(struct mt76_dev *dev, u32 offset, u32 mask, u32 val)
++{
++	val |= mt76_mmio_rr(dev, offset) & ~mask;
++	mt76_mmio_wr_coherent(dev, offset, val);
++	return val;
++}
++#endif
++
+ static u32 mt76_mmio_rmw(struct mt76_dev *dev, u32 offset, u32 mask, u32 val)
+ {
+ 	val |= mt76_mmio_rr(dev, offset) & ~mask;
+@@ -101,7 +126,7 @@ void mt76_set_irq_mask(struct mt76_dev *dev, u32 addr,
+ 			mtk_wed_device_irq_set_mask(&dev->mmio.wed,
+ 						    dev->mmio.irqmask);
+ 		else
+-			mt76_mmio_wr(dev, addr, dev->mmio.irqmask);
++			dev->bus->wr(dev, addr, dev->mmio.irqmask);
+ 	}
+ 	spin_unlock_irqrestore(&dev->mmio.irq_lock, flags);
+ }
+@@ -120,7 +145,25 @@ void mt76_mmio_init(struct mt76_dev *dev, void __iomem *regs)
+ 		.type = MT76_BUS_MMIO,
+ 	};
+ 
++#ifdef CONFIG_OUTER_CACHE_SYNC
++	static const struct mt76_bus_ops mt76_mmio_coherent_ops = {
++		.rr = mt76_mmio_rr,
++		.rmw = mt76_mmio_rmw_coherent,
++		.wr = mt76_mmio_wr_coherent,
++		.write_copy = mt76_mmio_write_copy,
++		.read_copy = mt76_mmio_read_copy,
++		.wr_rp = mt76_mmio_wr_rp,
++		.rd_rp = mt76_mmio_rd_rp,
++		.type = MT76_BUS_MMIO,
++	};
++#endif
++
+ 	dev->bus = &mt76_mmio_ops;
++#ifdef CONFIG_OUTER_CACHE_SYNC
++	/* coherent DMA: dma_set_mask() has set dma_skip_sync by now */
++	if (!dma_dev_need_sync(dev->dma_dev))
++		dev->bus = &mt76_mmio_coherent_ops;
++#endif
+ 	dev->mmio.regs = regs;
+ 
+ 	spin_lock_init(&dev->mmio.irq_lock);
+-- 
+2.56.1
+

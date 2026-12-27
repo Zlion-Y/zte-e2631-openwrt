@@ -1,0 +1,166 @@
+Port known E2631 SPI-NAND quirks to 7.3. Keep bit 5 for upstream ODTR.
+Sources: OP 041, 042, 045; Linux 7.3 already includes Dosilicon 037.
+
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -433,6 +433,7 @@
+ extern const struct spinand_manufacturer alliancememory_spinand_manufacturer;
+ extern const struct spinand_manufacturer ato_spinand_manufacturer;
+ extern const struct spinand_manufacturer dosilicon_spinand_manufacturer;
++extern const struct spinand_manufacturer zetta_spinand_manufacturer;
+ extern const struct spinand_manufacturer esmt_8c_spinand_manufacturer;
+ extern const struct spinand_manufacturer esmt_c8_spinand_manufacturer;
+ extern const struct spinand_manufacturer fmsh_spinand_manufacturer;
+@@ -492,6 +493,9 @@
+ #define SPINAND_HAS_READ_PLANE_SELECT_BIT		BIT(3)
+ #define SPINAND_NO_RAW_ACCESS				BIT(4)
+ #define SPINAND_ODTR_PACKED_PAGE_READ			BIT(5)
++#define SPINAND_FULL_PAGE_LOAD			BIT(6)
++#define SPINAND_BBM_FIRST_SECOND_LAST		BIT(7)
++#define SPINAND_BBM_SECOND_PAGE			BIT(8)
+ 
+ /**
+  * struct spinand_ondie_ecc_conf - private SPI-NAND on-die ECC engine structure
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -636,6 +636,10 @@
+ 			return ret;
+ 
+ 		if (!ret || ret > nbytes)
++			return -EIO;
++
++		/* A second reset load would discard the first fragment. */
++		if (ret < nbytes && spinand->flags & SPINAND_FULL_PAGE_LOAD)
+ 			return -EIO;
+ 
+ 		nbytes -= ret;
+@@ -1147,6 +1151,37 @@
+ 	return ret;
+ }
+ 
++/* Check extra marker pages with the chip-specific OOB access mode.
++ * Retry transport errors once before treating the block as unusable.
++ */
++static bool spinand_extra_pages_isbad(struct spinand_device *spinand,
++			    struct nand_page_io_req *req)
++{
++	struct nand_device *nand = spinand_to_nand(spinand);
++	const unsigned int pages[] = { 0, 1, nanddev_pages_per_eraseblock(nand) - 1 };
++	u8 *marker = req->oobbuf.in;
++	unsigned int i, count = spinand->flags & SPINAND_BBM_FIRST_SECOND_LAST ? 3 : 2;
++	int ret;
++
++	if (spinand->flags & SPINAND_NO_RAW_ACCESS)
++		req->mode = MTD_OPS_PLACE_OOB;
++	for (i = 0; i < count; i++) {
++		req->pos.page = pages[i];
++		req->ooblen = i == 0 ? 2 : 1;
++		memset(marker, 0xff, req->ooblen);
++		ret = spinand_read_page(spinand, req);
++		if (ret < 0 && ret != -EBADMSG) {
++			memset(marker, 0xff, req->ooblen);
++			ret = spinand_read_page(spinand, req);
++		}
++		if (ret < 0 && ret != -EBADMSG)
++			return true;
++		if (memchr_inv(marker, 0xff, req->ooblen))
++			return true;
++	}
++	return false;
++}
++
+ static bool spinand_isbad(struct nand_device *nand, const struct nand_pos *pos)
+ {
+ 	struct spinand_device *spinand = nand_to_spinand(nand);
+@@ -1161,7 +1196,11 @@
+ 	};
+ 	int ret;
+ 
+-	spinand_select_target(spinand, pos->target);
++	ret = spinand_select_target(spinand, pos->target);
++	if (ret)
++		return true;
++	if (spinand->flags & (SPINAND_BBM_FIRST_SECOND_LAST | SPINAND_BBM_SECOND_PAGE))
++		return spinand_extra_pages_isbad(spinand, &req);
+ 
+ 	ret = spinand_read_page(spinand, &req);
+ 	if (ret == -EOPNOTSUPP) {
+@@ -1538,6 +1577,7 @@
+ 	&alliancememory_spinand_manufacturer,
+ 	&ato_spinand_manufacturer,
+ 	&dosilicon_spinand_manufacturer,
++	&zetta_spinand_manufacturer,
+ 	&esmt_8c_spinand_manufacturer,
+ 	&esmt_c8_spinand_manufacturer,
+ 	&fmsh_spinand_manufacturer,
+--- a/drivers/mtd/nand/spi/skyhigh.c
++++ b/drivers/mtd/nand/spi/skyhigh.c
+@@ -87,8 +87,9 @@
+ 		     NAND_ECCREQ(6, 32),
+ 		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
+ 					      &write_cache_variants,
+-					      &update_cache_variants),
+-		     SPINAND_NO_RAW_ACCESS,
++					      &write_cache_variants),
++		     SPINAND_NO_RAW_ACCESS | SPINAND_FULL_PAGE_LOAD |
++		     SPINAND_BBM_FIRST_SECOND_LAST,
+ 		     SPINAND_ECCINFO(&skyhigh_spinand_ooblayout,
+ 				     skyhigh_spinand_ecc_get_status)),
+ 	SPINAND_INFO("S35ML01G300",
+--- a/drivers/mtd/nand/spi/dosilicon.c
++++ b/drivers/mtd/nand/spi/dosilicon.c
+@@ -161,3 +161,28 @@
+ 	.nchips = ARRAY_SIZE(dosilicon_spinand_table),
+ 	.ops = &dosilicon_spinand_manuf_ops,
+ };
++
++/* ZD35Q1GA has the same 4 x 16-byte spare segmentation and cache
++ * commands as the 64-byte Dosilicon parts. Its JEDEC ID is separate.
++ */
++static const struct spinand_info zetta_spinand_table[] = {
++	SPINAND_INFO("ZD35Q1GA",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x71),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT | SPINAND_BBM_SECOND_PAGE,
++		     SPINAND_ECCINFO(&ds35xx_ooblayout, NULL)),
++};
++
++static const struct spinand_manufacturer_ops zetta_spinand_manuf_ops = {};
++
++const struct spinand_manufacturer zetta_spinand_manufacturer = {
++	.id = 0xba,
++	.name = "ZettaDevice",
++	.chips = zetta_spinand_table,
++	.nchips = ARRAY_SIZE(zetta_spinand_table),
++	.ops = &zetta_spinand_manuf_ops,
++};
+--- a/drivers/mtd/nand/spi/foresee.c
++++ b/drivers/mtd/nand/spi/foresee.c
+@@ -94,7 +94,23 @@
+ 	return -EINVAL;
+ }
+ 
++static SPINAND_OP_VARIANTS(fs35nd01g_read_cache_variants,
++		SPINAND_PAGE_READ_FROM_CACHE_1S_4S_4S_OP(0, 2, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_2S_2S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_2S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_FAST_1S_1S_1S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_1S_OP(0, 0, NULL, 0, 0));
++
+ static const struct spinand_info foresee_spinand_table[] = {
++	SPINAND_INFO("FS35ND01G-S1Y2",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xea, 0x11),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&fs35nd01g_read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0, SPINAND_ECCINFO(NULL, NULL)),
+ 	SPINAND_INFO("F35SQA002G",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x72, 0x72),
+ 		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),

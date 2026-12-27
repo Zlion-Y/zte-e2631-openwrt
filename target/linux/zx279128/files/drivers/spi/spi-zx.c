@@ -205,30 +205,26 @@ static irqreturn_t zx_qspi_irq(int irq, void *dev_id)
 static int zx_qspi_read_fifo(struct zx_qspi *qspi, u32 len, u8 *val)
 {
 	struct device *dev = &qspi->ctrl->dev;
-	u32 nbytes = len;
 	u32 fifo, readval;
-	u32 cnt = 0;
+	u32 cnt = 0, words = DIV_ROUND_UP(len, sizeof(u32));
 	int ret;
 
-	len = ALIGN(len, 4) >> 2;
-	while (cnt < len) {
+	while (cnt < words) {
 		ret = readl_relaxed_poll_timeout_atomic(qspi->io_base + ZX_QSPI_SW_REG,
 							 fifo, fifo & ZX_QSPI_RX_FIFO_CNT_MASK, 1,
 							 30000);
 		if (ret) {
 			dev_err(dev, "fifo timeout (len:%d stat:%#x)\n",
-				len << 2, fifo);
+				len, fifo);
 			return ret;
 		}
-		fifo = min((fifo & ZX_QSPI_RX_FIFO_CNT_MASK) >> 8, len - cnt);
+		fifo = min((fifo & ZX_QSPI_RX_FIFO_CNT_MASK) >> 8, words - cnt);
 		while (fifo) {
-			u32 off = cnt << 2;
+			u32 off = cnt++ * sizeof(u32);
+			u32 count = min_t(u32, sizeof(u32), len - off);
 
 			readval = readl_relaxed(qspi->io_base + ZX_QSPI_DATA_REG);
-			if (off < nbytes)
-				memcpy(val + off, &readval,
-				       min_t(u32, 4, nbytes - off));
-			cnt++;
+			memcpy(val + off, &readval, count);
 			fifo--;
 		}
 	}
@@ -239,31 +235,27 @@ static int zx_qspi_read_fifo(struct zx_qspi *qspi, u32 len, u8 *val)
 static int zx_qspi_write_fifo(struct zx_qspi *qspi, u32 len, u8 *val)
 {
 	struct device *dev = &qspi->ctrl->dev;
-	u32 nbytes = len;
-	u32 cnt = 0;
+	u32 cnt = 0, words = DIV_ROUND_UP(len, sizeof(u32));
 	u32 fifo;
 	int ret;
 
-	len = ALIGN(len, 4) >> 2;
-	while (cnt < len) {
+	while (cnt < words) {
 		ret = readl_relaxed_poll_timeout_atomic(qspi->io_base + ZX_QSPI_SW_REG,
 							 fifo, fifo & ZX_QSPI_TX_FIFO_CNT_MASK, 1,
 							 30000);
 		if (ret) {
 			dev_err(dev, "fifo timeout (len:%d stat:%#x)\n",
-				len << 2, fifo);
+				len, fifo);
 			return ret;
 		}
-		fifo = min((fifo & ZX_QSPI_TX_FIFO_CNT_MASK) >> 16, len - cnt);
+		fifo = min((fifo & ZX_QSPI_TX_FIFO_CNT_MASK) >> 16, words - cnt);
 		while (fifo) {
-			u32 off = cnt << 2;
-			u32 w = 0;
+			u32 off = cnt++ * sizeof(u32);
+			u32 count = min_t(u32, sizeof(u32), len - off);
+			u32 word = U32_MAX;
 
-			if (off < nbytes)
-				memcpy(&w, val + off,
-				       min_t(u32, 4, nbytes - off));
-			writel_relaxed(w, qspi->io_base + ZX_QSPI_DATA_REG);
-			cnt++;
+			memcpy(&word, val + off, count);
+			writel_relaxed(word, qspi->io_base + ZX_QSPI_DATA_REG);
 			fifo--;
 		}
 	}
@@ -324,7 +316,7 @@ static u32 zx_qspi_setup_dma(struct zx_qspi *qspi, const struct spi_mem_op *op)
 		dma_dir = DMA_DEV_TO_MEM;
 		ctrl0 |= ZX_QSPI_RX_DMA_EN;
 		qspi->cur_dma_ch = qspi->ctrl->dma_rx;
-	} else if (op->data.dir == SPI_MEM_DATA_OUT && qspi->ctrl->dma_tx) {
+	} else if (qspi->ctrl->dma_tx) {
 		dma_dir = DMA_MEM_TO_DEV;
 		ctrl0 |= ZX_QSPI_TX_DMA_EN;
 		qspi->cur_dma_ch = qspi->ctrl->dma_tx;
@@ -480,9 +472,9 @@ static int zx_qspi_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
 	writel_relaxed(ZX_QSPI_START, qspi->io_base + ZX_QSPI_START_REG);
 
 	if (op->data.nbytes && ctrl0 & (ZX_QSPI_TX_DMA_EN | ZX_QSPI_RX_DMA_EN)) {
-		dev_dbg(dev, "Attempting DMA %x %s qspi %p...\n",
+		dev_dbg(dev, "Attempting DMA %x %s qspi 0x%08x...\n",
 			ctrl0, ctrl0 & ZX_QSPI_TX_DMA_EN ? "tx" : "rx",
-			qspi);
+			(unsigned int)qspi);
 		// qspi->dma_desc->callback = zx_qspi_dma_callback;
 		qspi->dma_desc->callback_result = zx_qspi_callback_result;
 		qspi->dma_desc->callback_param = qspi;
@@ -501,11 +493,7 @@ static int zx_qspi_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
 			if (!wait_for_completion_io_timeout(&qspi->dma_completion,
 					 msecs_to_jiffies(2000))) {
 				dev_err(dev, "DMA timed out\n");
-				dmaengine_terminate_sync(qspi->cur_dma_ch);
-				qspi->dma_desc = NULL;
 				spi_controller_dma_unmap_mem_op_data(qspi->ctrl, op, &qspi->sgt);
-				writel_relaxed(ctrl0 & ~(ZX_QSPI_TX_DMA_EN | ZX_QSPI_RX_DMA_EN),
-					       qspi->io_base + ZX_QSPI_CTRL0_REG);
 				return -EIO;
 			}
 		}
@@ -610,10 +598,10 @@ static int zx_qspi_probe(struct platform_device *pdev)
 	init_completion(&qspi->dma_completion);
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	qspi->phys_base = res->start;
 	qspi->io_base = devm_ioremap_resource(dev, res);
 	if (IS_ERR(qspi->io_base))
 		return PTR_ERR(qspi->io_base);
-	qspi->phys_base = res->start;
 
 	irq = platform_get_irq_optional(pdev, 0);
 	if (irq > 0) {
@@ -655,6 +643,7 @@ static int zx_qspi_probe(struct platform_device *pdev)
 	} else {
 		if (dmaengine_slave_config(qspi->ctrl->dma_rx, &dma_cfg)) {
 			dev_info(dev, "Cannot configure RX DMA, using PIO\n");
+			dma_release_channel(qspi->ctrl->dma_rx);
 			qspi->ctrl->dma_rx = NULL;
 		}
 	}
@@ -667,6 +656,7 @@ static int zx_qspi_probe(struct platform_device *pdev)
 	} else {
 		if (dmaengine_slave_config(qspi->ctrl->dma_tx, &dma_cfg)) {
 			dev_info(dev, "Cannot configure TX DMA, using PIO\n");
+			dma_release_channel(qspi->ctrl->dma_tx);
 			qspi->ctrl->dma_tx = NULL;
 		}
 	}
@@ -717,7 +707,7 @@ static void zx_qspi_remove(struct platform_device *pdev)
 {
 	struct zx_qspi *qspi = platform_get_drvdata(pdev);
 
-	writel_relaxed(0, qspi->io_base + ZX_QSPI_EN_REG);
+	writel_relaxed(~ZX_QSPI_EN, qspi->io_base + ZX_QSPI_EN_REG);
 }
 
 static const struct of_device_id zx_qspi_match[] = {

@@ -1,0 +1,12 @@
+#!/bin/sh
+# The RAM diagnostic image deliberately has no release channel.
+
+case "$1" in
+	check)
+		if [ "$#" -eq 2 ]; then
+			exec /usr/sbin/e2631-fwslot check "$2"
+		fi
+		;;
+esac
+echo "e2631-upgrade: the E2631 ZWRT RAM image has no online upgrade channel" >&2
+exit 1

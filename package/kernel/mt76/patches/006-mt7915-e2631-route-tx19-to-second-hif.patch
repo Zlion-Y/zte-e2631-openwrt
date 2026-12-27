@@ -1,0 +1,93 @@
+mt76: mt7915: route E2631 band 1 TX19 over PCIe1 when opted in
+
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -1,9 +1,20 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2020 MediaTek Inc. */
++
++#include <linux/moduleparam.h>
++#include <linux/of.h>
+ 
+ #include "mt7915.h"
+ #include "../dma.h"
+ #include "mac.h"
++
++#define MT7916_WFDMA_TX19_ROUTE     MT_WFDMA_EXT_CSR_PHYS(0x2c)
++#define MT7916_WFDMA_TX19_MASK      GENMASK(25, 17)
++#define MT7916_WFDMA_TX19_PCIE1     (BIT(25) | BIT(23))
++
++static bool e2631_hif2_tx19;
++module_param(e2631_hif2_tx19, bool, 0444);
++MODULE_PARM_DESC(e2631_hif2_tx19, "Route MT7916 band 1 TX19 through the second PCIe HIF on E2631");
+ 
+ static int
+ mt7915_init_tx_queues(struct mt7915_phy *phy, int idx, int n_desc, int ring_base)
+@@ -374,6 +385,10 @@
+ 	/* configure perfetch settings */
+ 	mt7915_dma_prefetch(dev);
+ 
++	if (dev->e2631_hif2_tx19)
++		mt76_rmw(dev, MT7916_WFDMA_TX19_ROUTE, MT7916_WFDMA_TX19_MASK,
++			 MT7916_WFDMA_TX19_PCIE1);
++
+ 	/* hif wait WFDMA idle */
+ 	mt76_set(dev, MT_WFDMA0_BUSY_ENA,
+ 		 MT_WFDMA0_BUSY_ENA_TX_FIFO0 |
+@@ -420,6 +435,14 @@
+ 		hif1_ofs = MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0);
+ 
+ 	mt7915_dma_disable(dev, true);
++
++	dev->e2631_hif2_tx19 = e2631_hif2_tx19 && phy2 && dev->hif2 &&
++			     is_mt7916(mdev) &&
++			     !mtk_wed_device_active(&mdev->mmio.wed) &&
++			     of_machine_is_compatible("zte,zxhn-e2631");
++	if (dev->e2631_hif2_tx19)
++		dev->e2631_tx19_route = mt76_rr(dev, MT7916_WFDMA_TX19_ROUTE) &
++				       MT7916_WFDMA_TX19_MASK;
+ 
+ 	if (mtk_wed_device_active(&mdev->mmio.wed)) {
+ 		if (!is_mt798x(mdev)) {
+@@ -449,12 +472,19 @@
+ 		return ret;
+ 
+ 	if (phy2) {
++		u32 ring_base = MT_TXQ_RING_BASE(1);
++
++		if (dev->e2631_hif2_tx19)
++			ring_base += hif1_ofs;
+ 		ret = mt7915_init_tx_queues(phy2,
+ 					    MT_TXQ_ID(phy2->mt76->band_idx),
+ 					    MT7915_TX_RING_SIZE,
+-					    MT_TXQ_RING_BASE(1));
++					    ring_base);
+ 		if (ret)
+ 			return ret;
++		if (dev->e2631_hif2_tx19)
++			dev_info(mdev->dev, "E2631: MT7916 band 1 TX19 ring uses PCIe1 (%#x)\n",
++				 ring_base + MT_TXQ_ID(phy2->mt76->band_idx) * MT_RING_SIZE);
+ 	}
+ 
+ 	/* command to WM */
+@@ -651,5 +681,9 @@
+ {
+ 	mt7915_dma_disable(dev, true);
+ 
++	if (dev->e2631_hif2_tx19)
++		mt76_rmw(dev, MT7916_WFDMA_TX19_ROUTE, MT7916_WFDMA_TX19_MASK,
++			 dev->e2631_tx19_route);
++
+ 	mt76_dma_cleanup(&dev->mt76);
+ }
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -262,6 +262,8 @@
+ 	};
+ 
+ 	struct mt7915_hif *hif2;
++	u32 e2631_tx19_route;
++	bool e2631_hif2_tx19;
+ 	struct mt7915_reg_desc reg;
+ 	u8 q_id[MT7915_MAX_QUEUE];
+ 	u32 q_int_mask[MT7915_MAX_QUEUE];

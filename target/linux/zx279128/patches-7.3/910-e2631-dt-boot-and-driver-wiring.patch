@@ -1,0 +1,59 @@
+Wire ZX279128S device-tree partition parsing and the Sanechips PHY.
+
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -415,6 +415,9 @@
+ 	tristate "Rockchip Ethernet PHYs"
+ 	help
+ 	  Currently supports the integrated Ethernet PHY.
++
++config SANECHIPS_PHY
++	tristate "Sanechips ZX5201 PHY"
+ 
+ config SMSC_PHY
+ 	tristate "SMSC PHYs"
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -102,3 +102,5 @@
+ obj-$(CONFIG_TERANETICS_PHY)	+= teranetics.o
+ obj-$(CONFIG_VITESSE_PHY)	+= vitesse.o
+ obj-$(CONFIG_XILINX_GMII2RGMII) += xilinx_gmii2rgmii.o
++
++obj-$(CONFIG_SANECHIPS_PHY) += sanechips.o
+--- a/drivers/mtd/parsers/Kconfig
++++ b/drivers/mtd/parsers/Kconfig
+@@ -62,6 +62,10 @@
+ 
+ 	  If unsure, say 'N'.
+ 
++config MTD_ZX279128S_SLOTPART
++	tristate "ZX279128S device tree firmware slots"
++	depends on OF
++
+ config MTD_OF_PARTS
+ 	tristate "OpenFirmware (device tree) partitioning parser"
+ 	default y
+--- a/drivers/mtd/parsers/Makefile
++++ b/drivers/mtd/parsers/Makefile
+@@ -15,3 +15,5 @@
+ obj-$(CONFIG_MTD_SHARPSL_PARTS)		+= sharpslpart.o
+ obj-$(CONFIG_MTD_REDBOOT_PARTS)		+= redboot.o
+ obj-$(CONFIG_MTD_QCOMSMEM_PARTS)	+= qcomsmempart.o
++
++obj-$(CONFIG_MTD_ZX279128S_SLOTPART) += zx279128s-slotpart.o
+--- a/drivers/of/fdt.c
++++ b/drivers/of/fdt.c
+@@ -1120,6 +1120,13 @@
+ 				fdt_totalsize(initial_boot_params));
+ 	}
+ 
++	/* A board DT can supply arguments for its OpenWrt root filesystem. */
++	p = of_get_flat_dt_prop(node, "openwrt,bootargs", &l);
++	if (p && l > 1) {
++		strscpy(cmdline, p, min(l, COMMAND_LINE_SIZE));
++		goto handle_cmdline;
++	}
++
+ 	/* Retrieve command line */
+ 	p = of_get_flat_dt_prop(node, "bootargs", &l);
+ 	if (p != NULL && l > 0)

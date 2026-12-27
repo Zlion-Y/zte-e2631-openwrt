@@ -1,0 +1,147 @@
+name: Build firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: OpenWrt target
+        type: string
+        default: 'zx279128'
+      subtarget:
+        description: OpenWrt subtarget
+        type: string
+        default: 'generic'
+      profile:
+        description: Device profile
+        type: string
+        default: 'zte_zxhn-e2631'
+      packages_file:
+        description: Package fragment under .github/firmware/
+        type: string
+        default: ''
+      add_packages:
+        description: Additional built-in package names
+        type: string
+        default: ''
+      remove_packages:
+        description: Optional package names to omit
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      target:
+        description: OpenWrt target
+        type: string
+        default: 'zx279128'
+      subtarget:
+        description: OpenWrt subtarget
+        type: string
+        default: 'generic'
+      profile:
+        description: Device profile
+        type: string
+        default: 'zte_zxhn-e2631'
+      packages_file:
+        description: Package fragment under .github/firmware/
+        type: string
+        default: ''
+      add_packages:
+        description: Additional built-in package names
+        type: string
+        default: ''
+      remove_packages:
+        description: Optional package names to omit
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      FW_TARGET: ${{ inputs.target }}
+      FW_SUBTARGET: ${{ inputs.subtarget }}
+      FW_PROFILE: ${{ inputs.profile }}
+      FW_PACKAGES_FILE: ${{ inputs.packages_file }}
+      FW_ADD_PACKAGES: ${{ inputs.add_packages }}
+      FW_REMOVE_PACKAGES: ${{ inputs.remove_packages }}
+    steps:
+      - name: Check out caller source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib gettext \
+            libelf-dev libncurses-dev libssl-dev python3 python3-setuptools rsync swig unzip \
+            zlib1g-dev file wget ccache device-tree-compiler xsltproc
+          df -h .
+
+      - name: Resolve feeds and selected packages
+        run: |
+          mkdir -p build-evidence
+          ./scripts/feeds update -a 2>&1 | tee build-evidence/feeds-update.log
+          ./scripts/feeds install -a 2>&1 | tee build-evidence/feeds-install.log
+          args=(--target "$FW_TARGET" --subtarget "$FW_SUBTARGET" --profile "$FW_PROFILE"
+                --add-packages "$FW_ADD_PACKAGES" --remove-packages "$FW_REMOVE_PACKAGES")
+          if [[ -n "$FW_PACKAGES_FILE" ]]; then
+            args+=(--packages-file "$FW_PACKAGES_FILE")
+          fi
+          scripts/configure-firmware.py "${args[@]}" 2>&1 | tee build-evidence/defconfig.log
+          cp .config build-evidence/resolved.config
+          {
+            git rev-parse HEAD
+            printf 'profile: %s/%s/%s\n' "$FW_TARGET" "$FW_SUBTARGET" "$FW_PROFILE"
+            for feed in feeds/*; do
+              if [[ -d "$feed/.git" ]]; then
+                printf '%s ' "$feed"
+                git -C "$feed" rev-parse HEAD
+              fi
+            done
+          } > build-evidence/BUILD-INFO.txt
+        shell: bash
+
+      - name: Download and build
+        run: |
+          make download -j4 2>&1 | tee build-evidence/download.log
+          make -j"$(nproc)" V=s 2>&1 | tee build-evidence/world.log
+        shell: bash
+
+      - name: Check and collect outputs
+        run: |
+          target_dir="bin/targets/$FW_TARGET/$FW_SUBTARGET"
+          if [[ "$FW_TARGET/$FW_SUBTARGET/$FW_PROFILE" == "zx279128/generic/zte_zxhn-e2631" ]]; then
+            shopt -s nullglob
+            images=("$target_dir"/*zte_zxhn-e2631*initramfs.uImage)
+            [[ "${#images[@]}" -eq 1 ]]
+            python3 scripts/check-e2631-ram-image.py "${images[0]}"
+            persistent=("$target_dir"/*zte_zxhn-e2631*sysupgrade*)
+            [[ "${#persistent[@]}" -eq 0 ]]
+          fi
+          mkdir -p artifact/firmware artifact/packages
+          find "$target_dir" -maxdepth 1 -type f -exec cp -t artifact/firmware {} +
+          find "$target_dir" bin/packages -type f -name '*.apk' -exec cp --parents -t artifact/packages {} +
+          cp build-evidence/BUILD-INFO.txt build-evidence/resolved.config artifact/
+          (cd artifact && find . -type f -print0 | sort -z | xargs -0 sha256sum > ../SHA256SUMS)
+          mv SHA256SUMS artifact/
+        shell: bash
+
+      - name: Upload verified outputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: firmware-${{ github.run_id }}
+          path: artifact/
+          if-no-files-found: error
+
+      - name: Upload build evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: build-evidence-${{ github.run_id }}
+          path: build-evidence/
+          if-no-files-found: ignore

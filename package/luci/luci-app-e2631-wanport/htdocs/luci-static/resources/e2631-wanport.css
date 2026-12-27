@@ -1,0 +1,31 @@
+.e2631-port-mac code {
+	white-space: nowrap;
+	word-break: normal;
+}
+
+@media (max-width: 640px) {
+	.e2631-port-table.table .tr.table-titles {
+		display: none;
+	}
+
+	.e2631-port-table.table .tr:not(.table-titles) {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		align-items: center;
+		gap: 0.2rem 0.5rem;
+		padding: 0.65rem 0.8rem;
+	}
+
+	.e2631-port-table.table .tr .td {
+		width: auto;
+		padding: 0.15rem 0;
+		border: 0;
+		text-align: start;
+	}
+
+	.e2631-port-table .e2631-port-role,
+	.e2631-port-table .cbi-section-actions {
+		text-align: end;
+		justify-content: flex-end;
+	}
+}

@@ -1,0 +1,131 @@
+#!/bin/sh /etc/rc.common
+# Extroot activation gate for the 47 MiB userdata partition.
+#
+# Extroot activation:
+#   - activate verifies an attached UBIFS volume and copies the internal upper
+#     directory when the destination is empty.
+#   - autoadopt=1 also runs these steps for a populated internal overlay.
+#
+# The ROM fstab ships with the extroot mount DISABLED, because a read-write
+# mount of an unformatted UBI volume would auto-format it (UBIFS
+# create_default_filesystem).  This script is the one place that ever flips
+# the mount on, after it reads the entire upper directory with data CRC checks.
+#
+#   gate (this script, after mount_root done): initialize, migrate, enable;
+#   next boot 79_e2631_userdata   attaches the UBI device in preinit and
+#                                 block mounts the volume as /overlay.
+#
+# USE_PROCD is deliberately UNSET here: rc.common only tests [ -n "$USE_PROCD" ],
+# so writing the value 0 still counts as "set", switches into the procd branch
+# and replaces start() with a wrapper that does nothing (this script never opens
+# a procd instance) - the gate silently never ran. Unset = start() runs.
+
+# S95done can switch the first boot from tmpfs to the internal JFFS2 overlay.
+START=96
+EXTRA_COMMANDS="activate"
+EXTRA_HELP="	activate	Verify and enable attached userdata for the next boot"
+
+vol_device() {
+	idx=""
+	for d in /sys/class/mtd/mtd[0-9]*; do
+		[ -r "$d/name" ] || continue
+		if [ "$(cat "$d/name")" = "userdata" ]; then idx=${d##*/mtd}; break; fi
+	done
+	[ -n "$idx" ] || return 1
+	[ "$(cat /sys/class/ubi/ubi0/mtd_num 2>/dev/null)" = "$idx" ] || return 1
+	[ "$(cat /sys/class/ubi/ubi0_0/name 2>/dev/null)" = "userdata" ] || return 1
+	[ -e /dev/ubi0_0 ] || return 1
+	echo /dev/ubi0_0
+}
+
+ubifs_formatted() {
+	# UBIFS superblock node magic at LEB 0 offset 0: 0x06101831, stored
+	# little-endian, so the first bytes are 31 18 10 06.
+	# md5sum, not od/hexdump: this image's busybox ships neither applet.
+	dev=$(vol_device) || return 1
+	[ "$(dd if="$dev" bs=4 count=1 2>/dev/null | md5sum | cut -c1-32)" = "570471baa3a367a44fa9baef107a7216" ]
+}
+
+active() { grep -qs ' /overlay .*ubifs' /proc/mounts; }
+
+autoadopt() {
+	[ "$(uci -q get e2631.storage.autoadopt)" = "1" ]
+}
+
+migrate_and_enable() (
+	dev=$(vol_device) || exit 1
+	lock=/tmp/e2631-userdata-init.lock
+	mkdir "$lock" || exit 1
+	mnt=""
+	stage=""
+	trap '
+		[ -z "$stage" ] || rm -rf "$stage"
+		if [ -n "$mnt" ]; then
+			umount "$mnt" 2>/dev/null
+			rmdir "$mnt"
+		fi
+		rmdir "$lock"
+	' EXIT
+	mnt=$(mktemp -d /tmp/e2631-adopt.XXXXXX) || exit 1
+	mount -t ubifs -o ro,chk_data_crc "$dev" "$mnt" || exit 1
+	if [ -d /overlay/upper ] && [ ! -e "$mnt/upper" ]; then
+		umount "$mnt" || exit 1
+		mount -t ubifs -o chk_data_crc "$dev" "$mnt" || exit 1
+		# Publish the migrated upper directory only after both tar commands
+		# finish, so a failed copy can be retried before extroot is enabled.
+		stage=$(mktemp -d "$mnt/.e2631-migrate.XXXXXX") || exit 1
+		set -o pipefail
+		/usr/libexec/tar-gnu --xattrs --xattrs-include='*' --acls -C /overlay -cf - upper |
+			/usr/libexec/tar-gnu --xattrs --xattrs-include='*' --acls -C "$stage" -xpf - || exit 1
+		mv "$stage/upper" "$mnt/upper" || exit 1
+		rmdir "$stage" || exit 1
+		stage=""
+		umount "$mnt" || exit 1
+		mount -t ubifs -o ro,chk_data_crc "$dev" "$mnt" || exit 1
+	fi
+	[ -d "$mnt/upper" ] && [ ! -L "$mnt/upper" ] || exit 1
+	tar -C "$mnt" -cf - upper >/dev/null || exit 1
+	umount "$mnt" || exit 1
+	rmdir "$mnt" || exit 1
+	mnt=""
+	uci set fstab.e2631_extroot.options='rw,chk_data_crc' &&
+		uci set fstab.e2631_extroot.enabled='1' && uci commit fstab || exit 1
+	echo "e2631-userdata: extroot enabled - /overlay moves to the 47 MiB volume on the NEXT boot" > /dev/kmsg
+)
+
+activate() {
+	if ! grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts || ! ubifs_formatted; then
+		echo "e2631-userdata: activation requires writable internal JFFS2 and an attached, formatted userdata volume" >&2
+		return 1
+	fi
+	migrate_and_enable
+}
+
+start() {
+	grep -qsE " /(|rom) squashfs " /proc/mounts || return 0
+	if active; then
+		if ! grep -qs ' /overlay ubifs rw[, ]' /proc/mounts; then
+			echo "e2631-userdata: extroot is read-only; back up accessible files and recover offline" > /dev/kmsg
+			return 1
+		fi
+		echo "e2631-userdata: extroot is the live /overlay" > /dev/kmsg
+		return 0
+	fi
+	if ! grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts; then
+		echo "e2631-userdata: persistent internal overlay is unavailable; deferring setup" > /dev/kmsg
+		return 0
+	fi
+	if [ "$(uci -q get fstab.e2631_extroot.enabled)" = 1 ]; then
+		echo "e2631-userdata: extroot mount failed; running on internal JFFS2, recover userdata offline" > /dev/kmsg
+		return 1
+	fi
+	if [ -e /tmp/e2631-userdata-attempted ] || ! autoadopt; then
+		return 0
+	fi
+	if { ubifs_formatted || /sbin/e2631-userdata-init --auto > /dev/kmsg 2>&1; } &&
+	   activate; then
+		return 0
+	fi
+	echo "e2631-userdata: auto-adopt failed; staying on internal JFFS2" > /dev/kmsg
+	return 1
+}
