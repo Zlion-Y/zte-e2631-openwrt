@@ -1,0 +1,43 @@
+Subject: [PATCH] netfilter: keep the plain wireless bridge path for ZX279128S IDM
+
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -3,6 +3,7 @@
+ #include <linux/module.h>
+ #include <linux/init.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_bridge.h>
+ #include <linux/netlink.h>
+ #include <linux/netfilter.h>
+ #include <linux/spinlock.h>
+@@ -233,8 +234,28 @@
+ 	unsigned char ha[ETH_ALEN];
+ 	int i;
+ 
+-	if (nft_dev_fill_forward_path(dst, ct, dir, ha, pkt->ethertype, &stack) < 0 ||
+-	    nft_dev_path_info(&stack, &info, ha, ft) < 0)
++	if (nft_dev_fill_forward_path(dst, ct, dir, ha, pkt->ethertype, &stack) < 0)
++		return -ENOENT;
++
++	/*
++	 * ZX279128S passes routed Wi-Fi frames between the PPE and a Linux
++	 * bridge through IDM. A plain AP has no flowtable hook of its own.
++	 * Keep that bridge as the neighbour output so the PPE can select
++	 * IDM and software can still transmit via the bridge on fallback.
++	 */
++	if (IS_ENABLED(CONFIG_ZX279128S_ETH) && nft_pf(pkt) == NFPROTO_IPV4 &&
++	    nf_flowtable_hw_offload(&ft->data) && stack.num_paths == 2 &&
++	    stack.path[0].type == DEV_PATH_BRIDGE &&
++	    stack.path[0].dev == dst->dev &&
++	    stack.path[1].type == DEV_PATH_IEEE80211 &&
++	    !br_vlan_enabled(dst->dev) &&
++	    !nft_flowtable_find_dev(stack.path[1].dev, ft)) {
++		route->tuple[dir].out.ifindex = dst->dev->ifindex;
++		dev_fill_forward_path_release(&stack);
++		return 0;
++	}
++
++	if (nft_dev_path_info(&stack, &info, ha, ft) < 0)
+ 		return -ENOENT;
+ 
+ 	route->tuple[!dir].in.ifindex = info.dev->ifindex;
