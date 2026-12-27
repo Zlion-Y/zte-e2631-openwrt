@@ -34,7 +34,7 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-		openwrt,bootargs = "console=ttyAMA0,115200n8 earlycon rootfstype=squashfs ro";
+		openwrt,bootargs = "console=ttyAMA0,115200n8 earlycon rootfstype=squashfs ro cma=24M";
 	};
 
 	memory@40000000 {

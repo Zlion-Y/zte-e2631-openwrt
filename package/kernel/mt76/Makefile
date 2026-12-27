@@ -237,7 +237,7 @@ define KernelPackage/mt7915e
   TITLE:=MediaTek MT7915e wireless driver
   DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +kmod-thermal +@DRIVER_11AX_SUPPORT +@KERNEL_RELAY
   FILES:= $(PKG_BUILD_DIR)/mt7915/mt7915e.ko
-  AUTOLOAD:=$(if $(CONFIG_TARGET_zx279128_DEVICE_zte_zxhn-e2631),,$(call AutoProbe,mt7915e))
+  AUTOLOAD:=$(if $(CONFIG_TARGET_zx279128_generic_DEVICE_zte_zxhn-e2631),,$(call AutoProbe,mt7915e))
 endef
 
 define KernelPackage/mt7916-firmware

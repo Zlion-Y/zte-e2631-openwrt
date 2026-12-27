@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# RAM boot starts above the bootloader DMA rings and exposes only 128 MiB.
+
+START=12
+
+start() {
+	grep -qsE ' /(|rom) squashfs ' /proc/mounts && return 0
+	local mem
+	mem=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+	[ "$mem" -le 131072 ] || return 0
+	sysctl -qw vm.min_free_kbytes=8192
+}

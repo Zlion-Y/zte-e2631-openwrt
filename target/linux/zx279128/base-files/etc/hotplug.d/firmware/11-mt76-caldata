@@ -1,10 +1,11 @@
 #!/bin/sh
 
 [ "$FIRMWARE" = mediatek/mt7916_eeprom.bin ] || exit 0
-[ "$(board_name)" = zte,zxhn-e2631 ] || exit 0
 [ -e "/lib/firmware/$FIRMWARE" ] && exit 0
 
 . /lib/functions/caldata.sh
+
+[ "$(board_name)" = zte,zxhn-e2631 ] || exit 0
 
 part=$(find_mtd_part wifi)
 [ -n "$part" ] || caldata_die "no MTD device found for partition wifi"
