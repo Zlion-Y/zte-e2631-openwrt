@@ -50,6 +50,7 @@
 #include <linux/moduleparam.h>
 #include <linux/netdevice.h>
 #include <linux/netfilter.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -739,8 +740,12 @@ int zx_idm_init(struct zx_eth_adapter *adapter)
 	ret = of_dma_configure(idm->dev, np, true);
 	if (!ret)
 		ret = dma_set_mask_and_coherent(idm->dev, DMA_BIT_MASK(32));
-	if (ret)
+	if (!ret && of_property_present(np, "memory-region"))
+		ret = devm_of_reserved_mem_device_init(idm->dev);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to configure IDM DMA\n");
 		goto err_pdev;
+	}
 
 	idm->napi_dev = alloc_netdev_dummy(0);
 	if (!idm->napi_dev) {

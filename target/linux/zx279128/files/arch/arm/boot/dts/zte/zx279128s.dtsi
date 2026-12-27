@@ -272,6 +272,14 @@
 			#reset-cells = <1>;
 		};
 
+		thermal: thermal-sensor@94100034 {
+			compatible = "zte,zx279128s-thermal";
+			reg = <0x94100034 0x0c>;
+			zte,crm2 = <&crm2>;
+			#thermal-sensor-cells = <0>;
+			status = "disabled";
+		};
+
 		/*
 		 * The pin mux. What most of its bits select isn't known, so each
 		 * bit is a pin of its own.

@@ -34,7 +34,7 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-		openwrt,bootargs = "console=ttyAMA0,115200n8 earlycon rootfstype=squashfs ro cma=24M";
+		openwrt,bootargs = "console=ttyAMA0,115200n8 earlycon rootfstype=squashfs ro cma=0";
 	};
 
 	memory@40000000 {
@@ -43,6 +43,33 @@
 		reg = <0x40000000 0x10000000>;
 	};
 
+
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * The PPE needs a 16 MiB DMA arena and IDM needs its own
+		 * rings. Keep the pool in the RAM bank available to both
+		 * the elevated RAM boot and normal boot. The mapped CMA
+		 * pool also preserves the PPE's cacheable RX alias.
+		 */
+		ppe_dma: dma-pool@4e000000 {
+			compatible = "shared-dma-pool";
+			reusable;
+			reg = <0x4e000000 0x01800000>;
+		};
+	};
+
+	thermal-zones {
+		soc-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <1000>;
+			thermal-sensors = <&thermal>;
+		};
+	};
 
 	leds {
 		compatible = "gpio-leds";
@@ -140,6 +167,7 @@
  * writing CMD/STATUS there reset the board within seconds.
  */
 &gmac {
+	memory-region = <&ppe_dma>;
 	status = "okay";
 
 	/*
@@ -151,6 +179,7 @@
 	idm {
 		interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
 		dma-coherent;
+		memory-region = <&ppe_dma>;
 	};
 };
 
@@ -585,4 +614,8 @@
  */
 &l2cc {
 	zte,l2c-io-read-lock;
+};
+
+&thermal {
+	status = "okay";
 };

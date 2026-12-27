@@ -32,6 +32,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/phy.h>
 #include <linux/platform_device.h>
 #include <linux/rtnetlink.h>
@@ -1293,6 +1294,12 @@ static int zx_eth_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to set the DMA mask\n");
 
+	if (of_property_present(dev->of_node, "memory-region")) {
+		ret = devm_of_reserved_mem_device_init(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to attach PPE DMA pool\n");
+	}
+
 	adapter = devm_kzalloc(dev, sizeof(*adapter), GFP_KERNEL);
 	if (!adapter)
 		return -ENOMEM;
@@ -1325,6 +1332,8 @@ static int zx_eth_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto err_hashtable;
 	}
+	dev_info(dev, "PPE DMA arena at %pad (%u MiB)\n",
+		 &adapter->buf_pool_dma, ZX_DMA_ARENA_SIZE / (1024 * 1024));
 	adapter->tab0 = adapter->buffer_pool + ZX_TAB0_OFFSET;
 	adapter->tab0_dma = adapter->buf_pool_dma + ZX_TAB0_OFFSET;
 	adapter->tab1 = adapter->buffer_pool + ZX_TAB1_OFFSET;

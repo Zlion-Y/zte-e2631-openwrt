@@ -11,6 +11,11 @@
   PCIe、PPE 等公共驱动。
 - E2631 的四口、PHY、MAC、双 HIF、Gen1 链路限制、分区和启动参数
   由 E2631 的设备树和配方描述。
+- PPE 和 IDM 共享设备树里的 24 MiB DMA 保留区。区域保留页映射，
+  用于维持 ARM PPE 接收路径的 cacheable alias。其他设备独立管理
+  各自的 DMA 内存。
+- SoC 温度由 thermal/hwmon 提供。CPU 总占用和每核占用可从
+  /proc/stat 的两次采样计算，负载平均值可从 /proc/loadavg 获取。
 - 删除了本 target 中 Z500 的设备 profile、启动 shim 及三口探测
   分支。板级设备树用独立的 uImage 配方附加到 SoC 内核。
 - 默认是 ARM Cortex-A9 软浮点 ABI，在新内核下重新编译工具和驱动。
