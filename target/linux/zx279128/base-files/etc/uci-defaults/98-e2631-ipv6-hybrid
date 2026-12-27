@@ -5,7 +5,11 @@
 [ "$(uci -q get dhcp.lan.interface)" = 'lan' ] || exit 0
 [ "$(uci -q get dhcp.lan.ignore)" != '1' ] || exit 0
 [ "$(uci -q get dhcp.lan.ra)" = 'server' ] || exit 0
-[ "$(uci -q get dhcp.lan.dhcpv6)" = 'server' ] || exit 0
+# ZWRT's odhcpd defaults use SLAAC with DHCPv6 disabled.
+case "$(uci -q get dhcp.lan.dhcpv6)" in
+    server|disabled) ;;
+    *) exit 0 ;;
+esac
 [ -z "$(uci -q get dhcp.wan6)" ] || exit 0
 [ -z "$(uci -q get network.wan6.ip6table)" ] || exit 0
 

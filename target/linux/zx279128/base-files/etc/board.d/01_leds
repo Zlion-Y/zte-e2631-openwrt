@@ -6,7 +6,7 @@ board_config_update
 
 case "$(board_name)" in
 zte,zxhn-e2631)
-	ucidef_set_led_netdev "wan" "WAN" "green:wan-online" "wan" "link tx rx"
+	ucidef_set_led_netdev "wan" "WAN" "green:wan-online" "wan" "link"
 	;;
 esac
 
