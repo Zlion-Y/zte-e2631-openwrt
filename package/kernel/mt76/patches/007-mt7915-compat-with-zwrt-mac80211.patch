@@ -1,0 +1,91 @@
+Adapt the E2631 mt76 source to ZWRT mac80211 backports.
+Based on ZWRT next mt76 compatibility patches 0090 and 0091.
+
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -422,10 +422,10 @@
+ 	u32 val;
+ 
+ 	if (ieee80211_is_action(fc) &&
+-	    skb->len >= IEEE80211_MIN_ACTION_SIZE(addba_req.capab) &&
++	    skb->len >= offsetofend(struct ieee80211_mgmt, u.action.u.addba_req.capab) &&
+ 	    mgmt->u.action.category == WLAN_CATEGORY_BACK &&
+-	    mgmt->u.action.action_code == WLAN_ACTION_ADDBA_REQ) {
+-		u16 capab = le16_to_cpu(mgmt->u.action.addba_req.capab);
++	    mgmt->u.action.u.addba_req.action_code == WLAN_ACTION_ADDBA_REQ) {
++		u16 capab = le16_to_cpu(mgmt->u.action.u.addba_req.capab);
+ 
+ 		txwi[5] |= cpu_to_le32(MT_TXD5_ADD_BA);
+ 		tid = (capab >> 2) & IEEE80211_QOS_CTL_TID_MASK;
+--- a/mt76_connac_mcu.c
++++ b/mt76_connac_mcu.c
+@@ -466,7 +466,6 @@
+ 		basic->aid = cpu_to_le16(link_sta->sta->aid);
+ 		break;
+ 	case NL80211_IFTYPE_NAN:
+-	case NL80211_IFTYPE_NAN_DATA:
+ 		basic->conn_type = cpu_to_le32(CONNECTION_NAN);
+ 		break;
+ 	default:
+@@ -1265,7 +1264,6 @@
+ 		basic_req.basic.conn_type = cpu_to_le32(CONNECTION_IBSS_ADHOC);
+ 		break;
+ 	case NL80211_IFTYPE_NAN:
+-	case NL80211_IFTYPE_NAN_DATA:
+ 		basic_req.basic.conn_type = cpu_to_le32(CONNECTION_NAN);
+ 		basic_req.basic.conn_state = !enable;
+ 		break;
+@@ -1680,7 +1678,6 @@
+ 		basic_req.basic.conn_type = cpu_to_le32(CONNECTION_IBSS_ADHOC);
+ 		break;
+ 	case NL80211_IFTYPE_NAN:
+-	case NL80211_IFTYPE_NAN_DATA:
+ 		basic_req.basic.conn_type = cpu_to_le32(CONNECTION_NAN);
+ 		basic_req.basic.active = enable;
+ 		break;
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1382,19 +1382,6 @@
+ 		return;
+ 
+ 	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
+-}
+-
+-static void mt7915_sta_set_airtime_weight(struct ieee80211_hw *hw,
+-					  struct ieee80211_vif *vif,
+-					  struct ieee80211_sta *sta, u16 weight)
+-{
+-	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+-	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+-
+-	if (is_mt7915(&dev->mt76) || !msta->wcid.sta)
+-		return;
+-
+-	mt7915_sta_vow_set_airtime_weight(dev, msta, weight);
+ }
+ 
+ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
+@@ -1897,7 +1884,6 @@
+ 	.sta_set_txpwr = mt7915_sta_set_txpwr,
+ 	.sta_set_4addr = mt7915_sta_set_4addr,
+ 	.sta_set_decap_offload = mt7915_sta_set_decap_offload,
+-	.sta_set_airtime_weight = mt7915_sta_set_airtime_weight,
+ 	.add_twt_setup = mt7915_mac_add_twt_setup,
+ 	.twt_teardown_request = mt7915_twt_teardown_request,
+ 	.set_frag_threshold = mt7915_set_frag_threshold,
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -2012,11 +2012,11 @@
+ 
+ 	if (changed & BSS_CHANGED_FILS_DISCOVERY) {
+ 		interval = vif->bss_conf.fils_discovery.max_interval;
+-		skb = ieee80211_get_fils_discovery_tmpl(hw, vif, 0);
++		skb = ieee80211_get_fils_discovery_tmpl(hw, vif);
+ 	} else if (changed & BSS_CHANGED_UNSOL_BCAST_PROBE_RESP &&
+ 		   vif->bss_conf.unsol_bcast_probe_resp_interval) {
+ 		interval = vif->bss_conf.unsol_bcast_probe_resp_interval;
+-		skb = ieee80211_get_unsol_bcast_probe_resp_tmpl(hw, vif, 0);
++		skb = ieee80211_get_unsol_bcast_probe_resp_tmpl(hw, vif);
+ 	}
+ 
+ 	if (!skb) {
