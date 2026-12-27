@@ -5,7 +5,8 @@ E2631_FWSLOT=/usr/sbin/e2631-fwslot
 RAMFS_COPY_BIN="$E2631_FWSLOT"
 
 e2631_legacy_image() {
-	[ "$(dd if="$1" bs=16 count=1 2>/dev/null | sha256sum | cut -c1-32)" = 3d25b5b9bf4079c6760449611963b6f1 ]
+	# Stage2 copies BusyBox but may omit the sha256sum symlink.
+	[ "$(dd if="$1" bs=16 count=1 2>/dev/null | busybox sha256sum | cut -c1-32)" = 3d25b5b9bf4079c6760449611963b6f1 ]
 }
 
 e2631_native_image() {

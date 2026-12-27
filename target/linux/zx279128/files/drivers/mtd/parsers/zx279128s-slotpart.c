@@ -6,6 +6,7 @@
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/align.h>
 #include <linux/module.h>
 #include <linux/mtd/mtd.h>
 #include <linux/mtd/partitions.h>
@@ -82,16 +83,35 @@ err:
 	return -ENOMEM;
 }
 
+static uint64_t zx_slotpart_overlay_offset(struct mtd_info *master,
+					 struct zx_slotpart_part *rootfs)
+{
+	uint8_t header[ZX_SP_SQUASHFS_HEADER_SIZE];
+	size_t retlen;
+	int ret;
+
+	if (!master->erasesize || !IS_ALIGNED(rootfs->ofs, master->erasesize) ||
+	    rootfs->size < sizeof(header))
+		return 0;
+
+	ret = mtd_read(master, rootfs->ofs, sizeof(header), &retlen, header);
+	if ((ret && !mtd_is_bitflip(ret)) || retlen != sizeof(header))
+		return 0;
+
+	return zx_sp_overlay_offset(header, rootfs->size, master->erasesize);
+}
+
 static int zx_slotpart_parse(struct mtd_info *master,
 			     const struct mtd_partition **pparts,
 			     struct mtd_part_parser_data *data)
 {
-	struct zx_slotpart_part *parts = NULL;
+	struct zx_slotpart_part *parts = NULL, *rootfs = NULL;
 	struct mtd_partition *out;
 	/* the 2x512-byte header buffers blow the 1024-byte frame budget: heap */
 	struct zx_slotpart_in *in;
 	struct zx_slotpart_out dec;
 	struct device_node *np, *flash;
+	u64 data_offset = 0;
 	int nr, i, ret;
 	u32 slot[2][2];
 
@@ -168,14 +188,34 @@ static int zx_slotpart_parse(struct mtd_info *master,
 				moved);
 	}
 
-	out = kcalloc(nr, sizeof(*out), GFP_KERNEL);
-	if (!out) {
-		while (nr--)
-			kfree(parts[nr].label);
-		kfree(parts);
-		kfree(in);
-		return -ENOMEM;
+	/* The persistent board DT selects the rootfs using the 7.3 MTD
+	 * binding. Derive its JFFS2 tail after rebasing to the active slot.
+	 */
+	for (i = 0; i < nr; i++) {
+		if (!of_property_read_bool(parts[i].np, "linux,rootfs"))
+			continue;
+		rootfs = &parts[i];
+		data_offset = zx_slotpart_overlay_offset(master, rootfs);
+		if (!data_offset)
+			pr_warn("no valid SquashFS overlay extent for %s\n", rootfs->label);
+		break;
 	}
+
+	out = kcalloc(nr + !!data_offset, sizeof(*out), GFP_KERNEL);
+	if (!out)
+		goto out_parts;
+
+	if (data_offset) {
+		out[nr].name = kstrdup("rootfs_data", GFP_KERNEL);
+		if (!out[nr].name) {
+			kfree(out);
+			goto out_parts;
+		}
+		out[nr].offset = rootfs->ofs + data_offset;
+		out[nr].size = rootfs->size - data_offset;
+		out[nr].mask_flags = rootfs->mask;
+	}
+
 	for (i = 0; i < nr; i++) {
 		out[i].name = parts[i].label;	/* ownership moves here */
 		out[i].offset = parts[i].ofs;
@@ -190,7 +230,14 @@ static int zx_slotpart_parse(struct mtd_info *master,
 	kfree(in);
 	*pparts = out;
 
-	return nr;
+	return nr + !!data_offset;
+
+out_parts:
+	while (nr--)
+		kfree(parts[nr].label);
+	kfree(parts);
+	kfree(in);
+	return -ENOMEM;
 
 out_node:
 	of_node_put(np);

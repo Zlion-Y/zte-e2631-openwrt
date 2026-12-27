@@ -50,6 +50,7 @@ def validate_uimage(image, address, writable):
             if result.returncode == 0 and result.stdout.split() == ["zte,zxhn-e2631", "zte,zx279128s"]:
                 paths = ["/"]
                 found = {}
+                root_devices = set()
                 while paths:
                     node = paths.pop()
                     children = subprocess.check_output(["fdtget", "-l", str(dtb), node],
@@ -64,12 +65,16 @@ def validate_uimage(image, address, writable):
                         properties = subprocess.check_output(["fdtget", "-p", str(dtb), part],
                                                              text=True).split()
                         found[label] = "read-only" in properties
+                        if "linux,rootfs" in properties:
+                            root_devices.add(label)
                 writable_windows = {"slot0", "slot1", "rootfs", "userdata"} if writable else set()
                 if not {"slot0", "slot1", "rootfs", "userdata", "wifi", "bootloader",
                         "tag", "slot1-header", "usercfg", "defcfg"}.issubset(found):
                     raise ValueError("incomplete E2631 partition layout")
                 if {name for name, readonly in found.items() if not readonly} != writable_windows:
                     raise ValueError("unexpected writable E2631 partitions")
+                if root_devices != ({"rootfs"} if writable else set()):
+                    raise ValueError("unexpected E2631 MTD root device")
                 return
     raise ValueError("missing appended E2631 DTB")
 

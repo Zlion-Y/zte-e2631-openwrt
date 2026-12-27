@@ -86,6 +86,28 @@ static uint32_t zx_sp_rd32(const uint8_t *p, unsigned ofs)
 	       (uint32_t)p[ofs + 2] << 16 | (uint32_t)p[ofs + 3] << 24;
 }
 
+/* Return the first full eraseblock after the SquashFS image, or zero
+ * when the active rootfs window cannot hold an internal overlay.
+ */
+#define ZX_SP_SQUASHFS_HEADER_SIZE 96
+
+static inline uint64_t zx_sp_overlay_offset(const uint8_t *hdr, uint64_t size,
+					   uint32_t erasesize)
+{
+	uint64_t used, mask;
+
+	if (!erasesize || (erasesize & (erasesize - 1)) || memcmp(hdr, "hsqs", 4))
+		return 0;
+
+	mask = (uint64_t)erasesize - 1;
+	used = zx_sp_rd32(hdr, 40) | (uint64_t)zx_sp_rd32(hdr, 44) << 32;
+	if ((size & mask) || size <= erasesize ||
+	    used < ZX_SP_SQUASHFS_HEADER_SIZE || used > size - erasesize)
+		return 0;
+
+	return (used + mask) & ~mask;
+}
+
 /* Is this slot's header one cspboot would accept?  Inner magic, then CRC1 -
  * exactly the two checks slot_scan() in e2631-fwslot makes. */
 static int zx_sp_header_valid(const uint8_t *hdr)

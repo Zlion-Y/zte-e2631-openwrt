@@ -15,6 +15,7 @@
 };
 
 &slot_rootfs {
+	linux,rootfs;
 	/delete-property/ read-only;
 };
 
