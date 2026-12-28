@@ -51,4 +51,3 @@ On Linux or WSL, update and install the feeds, select `zx279128/generic/zte_zxhn
 - [@zwthys-cyber](https://github.com/zwthys-cyber) — upgrade verification and CI.
 - [@cubingmucus998](https://github.com/cubingmucus998/zte-zx279128s-recon) and [@cnjn](https://github.com/cnjn) — device tree, partition layout, and related driver research.
 - The OpenWrt, Linux, and mt76 maintainers.
-- The upstream ZWRT maintainers and contributors.
