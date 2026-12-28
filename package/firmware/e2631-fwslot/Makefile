@@ -15,10 +15,9 @@ define Package/e2631-fwslot
 endef
 
 define Package/e2631-fwslot/description
-  Installs vendor-format upgrade images into the inactive firmware slot and
-  moves the boot selection by rewriting only the 512-byte version header, so
-  the vendor system in the other slot can be started again without touching a
-  byte of its kernel or root filesystem. "info" reports both slots.
+  Installs native sysupgrade images in the running ZWRT firmware slot and
+  verifies the intact fallback before writing. "info" reports both slots.
+  Includes NAND auditing and userdata block qualification.
 endef
 
 define Build/Prepare
@@ -27,9 +26,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	# Static on purpose: the first image has to be written from the vendor
-	# system, which runs uClibc and has no musl loader. A static binary is the
-	# only thing that runs there unchanged.
+	# Keep slot maintenance and read-only diagnostics usable in the upgrade RAMFS.
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -static -Wall -Werror \
 		-o $(PKG_BUILD_DIR)/e2631-fwslot $(PKG_BUILD_DIR)/e2631-fwslot.c
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -static -Wall -Werror \

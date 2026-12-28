@@ -1,123 +1,35 @@
 #!/bin/sh /etc/rc.common
-# Provision blank userdata and activate a volume initialized by this firmware.
-# Existing OP UBIFS volumes are left for explicit data migration.
 
 START=96
-EXTRA_COMMANDS="activate"
-EXTRA_HELP="	activate	Verify and enable attached userdata for the next boot"
-
-vol_device() {
-	idx=""
-	for d in /sys/class/mtd/mtd[0-9]*; do
-		[ -r "$d/name" ] || continue
-		if [ "$(cat "$d/name")" = "userdata" ]; then idx=${d##*/mtd}; break; fi
-	done
-	[ -n "$idx" ] || return 1
-	[ "$(cat /sys/class/ubi/ubi0/mtd_num 2>/dev/null)" = "$idx" ] || return 1
-	[ "$(cat /sys/class/ubi/ubi0_0/name 2>/dev/null)" = "userdata" ] || return 1
-	[ -e /dev/ubi0_0 ] || return 1
-	echo /dev/ubi0_0
-}
-
-ubifs_formatted() {
-	# UBIFS superblock node magic at LEB 0 offset 0: 0x06101831, stored
-	# little-endian, so the first bytes are 31 18 10 06.
-	# md5sum, not od/hexdump: this image's busybox ships neither applet.
-	dev=$(vol_device) || return 1
-	[ "$(dd if="$dev" bs=4 count=1 2>/dev/null | md5sum | cut -c1-32)" = "570471baa3a367a44fa9baef107a7216" ]
-}
-
-active() { grep -qs ' /overlay .*ubifs' /proc/mounts; }
-
-autoadopt() {
-	[ "$(uci -q get e2631.storage.autoadopt)" = "1" ]
-}
-
-migrate_and_enable() (
-	dev=$(vol_device) || exit 1
-	lock=/tmp/e2631-userdata-init.lock
-	mkdir "$lock" || exit 1
-	mnt=""
-	stage=""
-	trap '
-		[ -z "$stage" ] || rm -rf "$stage"
-		if [ -n "$mnt" ]; then
-			umount "$mnt" 2>/dev/null
-			rmdir "$mnt"
-		fi
-		rmdir "$lock"
-	' EXIT
-	mnt=$(mktemp -d /tmp/e2631-adopt.XXXXXX) || exit 1
-	mount -t ubifs -o ro,chk_data_crc "$dev" "$mnt" || exit 1
-	[ "$(cat "$mnt/.e2631-extroot" 2>/dev/null)" = e2631-zwrt-overlay-v1 ] || {
-		echo "e2631-userdata: existing userdata is not a ZWRT extroot" >&2
-		exit 1
-	}
-	if [ -d /overlay/upper ] && [ ! -e "$mnt/upper" ]; then
-		umount "$mnt" || exit 1
-		mount -t ubifs -o chk_data_crc "$dev" "$mnt" || exit 1
-		# Publish the migrated upper directory only after both tar commands
-		# finish, so a failed copy can be retried before extroot is enabled.
-		stage=$(mktemp -d "$mnt/.e2631-migrate.XXXXXX") || exit 1
-		set -o pipefail
-		/usr/libexec/tar-gnu --xattrs --xattrs-include='*' --acls -C /overlay -cf - upper |
-			/usr/libexec/tar-gnu --xattrs --xattrs-include='*' --acls -C "$stage" -xpf - || exit 1
-		mv "$stage/upper" "$mnt/upper" || exit 1
-		rmdir "$stage" || exit 1
-		stage=""
-		umount "$mnt" || exit 1
-		mount -t ubifs -o ro,chk_data_crc "$dev" "$mnt" || exit 1
-	fi
-	[ -d "$mnt/upper" ] && [ ! -L "$mnt/upper" ] || exit 1
-	tar -C "$mnt" -cf - upper >/dev/null || exit 1
-	umount "$mnt" || exit 1
-	rmdir "$mnt" || exit 1
-	mnt=""
-	[ -e /etc/config/fstab ] || : >/etc/config/fstab
-	uci set fstab.e2631_extroot=mount &&
-		uci set fstab.e2631_extroot.device='/dev/ubi0_0' &&
-		uci set fstab.e2631_extroot.target='/overlay' &&
-		uci set fstab.e2631_extroot.fstype='ubifs' &&
-		uci set fstab.e2631_extroot.options='rw,chk_data_crc' &&
-		uci set fstab.e2631_extroot.enabled='1' && uci commit fstab || exit 1
-	echo "e2631-userdata: extroot enabled - /overlay moves to the 47 MiB volume on the NEXT boot" > /dev/kmsg
-)
-
-activate() {
-	if ! grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts || ! ubifs_formatted; then
-		echo "e2631-userdata: activation requires writable internal JFFS2 and an attached, formatted userdata volume" >&2
-		return 1
-	fi
-	migrate_and_enable
-}
+STOP=10
 
 start() {
-	active && return 0
+	local state pending
+
 	grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts || return 0
-	[ "$(uci -q get fstab.e2631_extroot.enabled)" != 1 ] || return 0
-	autoadopt || return 0
-	local state result pending
+	[ "$(uci -q get e2631.storage.enabled)" != 0 ] || return 0
 	state=$(e2631-fwslot userdata-state) || return 1
 	pending=$(uci -q get e2631.storage.autoadopt_pending)
 	case "$state" in
 		blank)
+			[ "$(uci -q get e2631.storage.autoadopt)" = 1 ] || return 0
 			if [ "$pending" != 1 ]; then
-				# Record that this boot observed blank flash before formatting.
 				uci set e2631.storage.autoadopt_pending=1 &&
 					uci commit e2631 && sync || return 1
 			fi
 			;;
 		ubi)
-			[ "$pending" = 1 ] || return 0
+			if [ "$pending" != 1 ] || [ "$(uci -q get e2631.storage.autoadopt)" != 1 ]; then
+				/sbin/e2631-userdata-init --mount
+				return $?
+			fi
 			;;
 		*) return 0 ;;
 	esac
-
-	/sbin/e2631-userdata-init --auto >/dev/kmsg 2>&1 || return 1
-	activate
-	result=$?
-	ubidetach -d 0
-	[ "$result" = 0 ] || return "$result"
-	# Ensure the committed fstab survives before clearing the retry state.
+	/sbin/e2631-userdata-init --auto || return 1
 	sync && uci -q delete e2631.storage.autoadopt_pending && uci commit e2631
+}
+
+stop() {
+	/sbin/e2631-userdata-init --unmount
 }

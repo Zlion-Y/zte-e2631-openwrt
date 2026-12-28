@@ -1,4 +1,5 @@
 config storage 'storage'
-	# Adopt a blank E2631 userdata partition. Existing filesystems require
-	# a matching ZWRT ownership marker before they can be used as extroot.
+	# Mount the independent userdata volume after internal JFFS2 is active.
+	option enabled '1'
+	# Format blank userdata or resume initialization started by this system.
 	option autoadopt '1'

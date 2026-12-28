@@ -31,7 +31,11 @@ for u in /sys/class/ubi/ubi[0-9]*; do
 		dev=/dev/${v##*/}
 		# md5sum, not od: this image's busybox ships neither od nor hexdump
 		if [ "$(dd if="$dev" bs=4 count=1 2>/dev/null | md5sum | cut -c1-32)" = "570471baa3a367a44fa9baef107a7216" ]; then
-			echo "READY:$dev (formatted UBIFS)"
+			if grep -Fqs "$dev /mnt/userdata ubifs " /proc/mounts; then
+				echo "MOUNTED:$dev /mnt/userdata"
+			else
+				echo "READY:$dev (formatted UBIFS)"
+			fi
 		else
 			echo "VOLUME:$dev (no UBIFS superblock)"
 		fi

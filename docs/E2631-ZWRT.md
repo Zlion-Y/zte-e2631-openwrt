@@ -86,10 +86,19 @@ DMA，然后从 0x40008000 启动 Linux，保留完整的 256 MiB DDR
 
 当前持久化配方使用 OP 既有 28 MiB 双槽几何。内核区 4 MiB，
 rootfs 区 17 MiB，47 MiB userdata 独立。升级保护对侧完整原厂槽。
-切换基座时从干净的内部 overlay 开始。自动初始化从空白 userdata
-开始，在内部 JFFS2 记录初始化进度。重启后可继续已开始的初始化，
-只有匹配 ZWRT 标记的卷可激活为 overlay。旧 OP 卷需要单独核对后
-核对和备份。ZWRT 原地升级已在 FORESEE 样机验证。
+内置 JFFS2 始终是系统的持久化可写层。系统完成启动后，健康的
+47 MiB userdata UBIFS 可挂载到 /mnt/userdata。空白分区可自动
+初始化，已存在的卷经过识别、长度与 UBIFS 检查才尝试挂载。
+初始化或挂载失败时，系统仍使用内置 JFFS2。已有 OP 卷的数据
+作为普通文件保留。保留 e2631-userdata-init --plan、--mount、
+--unmount 和 --rebuild，以及 e2631-userdata-status 和
+e2631-nand-audit --scan 检查入口。--rebuild 从内置系统运行，
+需交互确认清空 47 MiB，然后逐块复检、隔离坏块并重建 UBIFS。
+FORESEE 样机已验证 ZWRT 原地升级，扩容和独立 userdata 使用
+本轮候选做验证。
+
+E2631 默认允许 32768 条软件连接跟踪，使用 16384 个哈希桶。
+这个参数与 PPE 硬件流表大小独立。
 
 2.4 GHz 的速率和延迟、切回原厂及 ZMesh 已接入，放在独立验收轮。
 本轮重点是启动、路由、无线基本功能、刷入与 ZWRT 原地升级、

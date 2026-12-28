@@ -1,0 +1,121 @@
+Prefer the complete GigaDevice GM9 IDs. Port OP 048's single-page read
+and ECC status handling for the ZX279128S SPI controller.
+
+--- a/drivers/mtd/nand/spi/gigadevice.c
++++ b/drivers/mtd/nand/spi/gigadevice.c
+@@ -8,6 +8,7 @@
+ #include <linux/device.h>
+ #include <linux/kernel.h>
+ #include <linux/mtd/spinand.h>
++#include <linux/of.h>
+ 
+ #define SPINAND_MFR_GIGADEVICE			0xC8
+ 
+@@ -97,6 +98,22 @@
+ 	return 0;
+ }
+ 
++static bool gd5fxgm9_zx_spifc(struct spinand_device *spinand)
++{
++	return of_device_is_compatible(spinand->spimem->spi->controller->dev.of_node,
++				       "zte,zx279128s-spifc");
++}
++
++static int gd5fxgm9_configure(struct spinand_device *spinand, enum spinand_bus_interface iface)
++{
++	if (!gd5fxgm9_zx_spifc(spinand))
++		return 0;
++
++	/* This controller uses the standard single-page dummy phase. */
++	spinand->set_cont_read = NULL;
++	return spinand_upd_cfg(spinand, GD_FEATURE_NR, GD_FEATURE_NR);
++}
++
+ static int gd5fxgm9_ecc_get_status(struct spinand_device *spinand, u8 status)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+@@ -110,9 +127,22 @@
+ 	case GD5FXGQ4XA_STATUS_ECC_1_7_BITFLIPS:
+ 		ret = gd5fxgm9_get_eccsr(spinand, spinand->scratchbuf);
+ 		if (ret)
+-			return nanddev_get_ecc_conf(nand)->strength;
++			return gd5fxgm9_zx_spifc(spinand) ? ret :
++				nanddev_get_ecc_conf(nand)->strength;
+ 
+ 		eccsr = *spinand->scratchbuf;
++		if (gd5fxgm9_zx_spifc(spinand)) {
++			switch (FIELD_GET(GENMASK(3, 2), eccsr)) {
++			case 0:
++				return 0;
++			case 1:
++				return eccsr;
++			case 2:
++				return -EBADMSG;
++			case 3:
++				return 8;
++			}
++		}
+ 		if (WARN_ON(!eccsr || eccsr > nanddev_get_ecc_conf(nand)->strength))
+ 			return nanddev_get_ecc_conf(nand)->strength;
+ 
+@@ -524,6 +554,31 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&gd5fxgqx_variant2_ooblayout,
+ 				     gd5fxgq5xexxg_ecc_get_status)),
++	/* Match the extended IDs before the older 0x91 and 0x81 parts. */
++	SPINAND_INFO("GD5F1GM9UExxG",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x91, 0x01),
++		     NAND_MEMORG(1, 2048, 128, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants_1gq5,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&gd5fxgqx_variant2_ooblayout,
++				     gd5fxgm9_ecc_get_status),
++			SPINAND_CONT_READ(gd5fxgm9_set_continuous_read),
++			SPINAND_CONFIGURE_CHIP(gd5fxgm9_configure)),
++	SPINAND_INFO("GD5F1GM9RExxG",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x81, 0x01),
++		     NAND_MEMORG(1, 2048, 128, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants_1gq5,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&gd5fxgqx_variant2_ooblayout,
++				     gd5fxgm9_ecc_get_status),
++			SPINAND_CONT_READ(gd5fxgm9_set_continuous_read),
++			SPINAND_CONFIGURE_CHIP(gd5fxgm9_configure)),
+ 	SPINAND_INFO("GD5F1GM7UExxG",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x91),
+ 		     NAND_MEMORG(1, 2048, 128, 64, 1024, 20, 1, 1, 1),
+@@ -614,28 +669,6 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&gd5fxgqx_variant2_ooblayout,
+ 				     gd5fxgq4uexxg_ecc_get_status)),
+-	SPINAND_INFO("GD5F1GM9UExxG",
+-		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x91, 0x01),
+-		     NAND_MEMORG(1, 2048, 128, 64, 1024, 20, 1, 1, 1),
+-		     NAND_ECCREQ(8, 512),
+-		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants_1gq5,
+-					      &write_cache_variants,
+-					      &update_cache_variants),
+-		     SPINAND_HAS_QE_BIT,
+-		     SPINAND_ECCINFO(&gd5fxgqx_variant2_ooblayout,
+-				     gd5fxgm9_ecc_get_status),
+-			SPINAND_CONT_READ(gd5fxgm9_set_continuous_read)),
+-	SPINAND_INFO("GD5F1GM9RExxG",
+-		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x81, 0x01),
+-		     NAND_MEMORG(1, 2048, 128, 64, 1024, 20, 1, 1, 1),
+-		     NAND_ECCREQ(8, 512),
+-		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants_1gq5,
+-					      &write_cache_variants,
+-					      &update_cache_variants),
+-		     SPINAND_HAS_QE_BIT,
+-		     SPINAND_ECCINFO(&gd5fxgqx_variant2_ooblayout,
+-				     gd5fxgm9_ecc_get_status),
+-			SPINAND_CONT_READ(gd5fxgm9_set_continuous_read)),
+ };
+ 
+ static int gd5fxgm9_spinand_init(struct spinand_device *spinand)
