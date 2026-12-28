@@ -58,10 +58,9 @@ RAM 预览只显示该入口的状态。其他 LuCI 插件从自定义构建选�
 
 在自己的 fork 添加 package/ 下的源码包或固定 commit 的 feed。
 在 .github/firmware 下写 CONFIG_PACKAGE_NAME=y/m/n 配方。y 为内置，
-m 为独立 APK，n 为取消选择。Actions 选择 Build firmware，并填
-packages_file，或用 add_packages 和 remove_packages 调整默认集合。
-本地可向 scripts/configure-firmware.py 传相同参数。产物在 Actions
-运行附件中下载，附最终配置、来源、构建记录和哈希。
+m 为独立 APK，n 为取消选择。本地向 scripts/configure-firmware.py
+传入 --packages-file，或使用 --add-packages 和 --remove-packages
+调整默认集合。GitHub Actions 配方在 .github/deferred-workflows/。
 
 ## 原厂首装
 
@@ -106,6 +105,6 @@ FORESEE 样机已验证 ZWRT 原地升级，扩容和独立 userdata 使用
 E2631 默认允许 32768 条软件连接跟踪，使用 16384 个哈希桶。
 这个参数与 PPE 硬件流表大小独立。
 
-2.4 GHz 的速率和延迟、切回原厂及 ZMesh 已接入，放在独立验收轮。
-本轮重点是启动、路由、无线基本功能、刷入与 ZWRT 原地升级、
-内置和扩展存储。每份候选按提交、镜像哈希和实际覆盖记录。
+实机已验证切回原厂和 SR7010 有线 ZMesh 入网，并在 FORESEE cd:71
+和 SkyHigh 01:15 样机验证 47 MiB 数据卷。2.4 GHz 速率与延迟、其他
+SPI-NAND 批次及 Denali 实机仍待覆盖。各构建及验收范围见发布说明。
