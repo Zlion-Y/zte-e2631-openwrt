@@ -101,6 +101,17 @@ static uint64_t zx_slotpart_overlay_offset(struct mtd_info *master,
 	return zx_sp_overlay_offset(header, rootfs->size, master->erasesize);
 }
 
+static bool zx_slotpart_has_magic(struct mtd_info *master, u64 offset,
+				  const char expected[4])
+{
+	char magic[4];
+	size_t len = 0;
+	int ret = mtd_read(master, offset, sizeof(magic), &len, magic);
+
+	return (!ret || mtd_is_bitflip(ret)) && len == sizeof(magic) &&
+	       !memcmp(magic, expected, sizeof(magic));
+}
+
 static int zx_slotpart_parse(struct mtd_info *master,
 			     const struct mtd_partition **pparts,
 			     struct mtd_part_parser_data *data)
@@ -176,6 +187,10 @@ static int zx_slotpart_parse(struct mtd_info *master,
 			if ((!ret || mtd_is_bitflip(ret)) && retlen == sizeof(expanded_hdr) &&
 			    zx_sp_expanded_header_valid(expanded_hdr, in->base[i], expanded,
 							in->fs_delta) &&
+			    zx_sp_rd32(expanded_hdr, 0x4c) == in->base[0] &&
+			    zx_sp_rd32(expanded_hdr, 0x5c) == in->base[1] &&
+			    zx_slotpart_has_magic(master, in->base[i] + 32, "\x27\x05\x19\x56") &&
+			    zx_slotpart_has_magic(master, in->base[i] + in->fs_delta, "hsqs") &&
 			    (!in->have_hdr[i] || !zx_sp_header_valid(in->hdr[i]) ||
 			     zx_sp_rd32(expanded_hdr, ZX_SP_SERIAL_OFS) >
 			     zx_sp_rd32(in->hdr[i], ZX_SP_SERIAL_OFS))) {

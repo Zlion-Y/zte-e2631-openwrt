@@ -85,7 +85,12 @@ DMA，然后从 0x40008000 启动 Linux，保留完整的 256 MiB DDR
 地址范围。sysupgrade.tar 用于已安装的 E2631 ZWRT。
 
 当前持久化配方使用 OP 既有 28 MiB 双槽几何。内核区 4 MiB，
-rootfs 区 17 MiB，47 MiB userdata 独立。升级保护对侧完整原厂槽。
+rootfs 区按有效版本头使用 17 MiB 或 23 MiB，47 MiB userdata 独立。
+27 MiB 布局由槽头边界和已写入的内核、SquashFS 共同核对。版本
+显示名称可由安装渠道设置。若已运行的 27 MiB ZWRT 槽带原厂
+显示版本，先备份配置，再用同构建的原生 sysupgrade.tar 重装一次。
+同版恢复需逐字节匹配已安装的 uImage 和 SquashFS。常规升级和
+同版恢复均保护对侧完整原厂槽。
 内置 JFFS2 始终是系统的持久化可写层。系统完成启动后，健康的
 47 MiB userdata UBIFS 可挂载到 /mnt/userdata。空白分区可自动
 初始化，已存在的卷经过识别、长度与 UBIFS 检查才尝试挂载。

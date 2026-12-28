@@ -985,9 +985,38 @@ static FILE *native_open_image(const char *path, const char *member, pid_t *pid)
 	return fdopen(output[0], "rb");
 }
 
+struct installed_region {
+	struct mtd *m;
+	uint64_t offset;
+	size_t size;
+};
+
+static void native_compare(const struct installed_region *region, size_t offset,
+			   const uint8_t *data, size_t size)
+{
+	uint8_t installed[4096];
+
+	if (!region || offset >= region->size)
+		return;
+	if (size > region->size - offset)
+		size = region->size - offset;
+	while (size) {
+		size_t count = size < sizeof(installed) ? size : sizeof(installed);
+
+		mtd_read(region->m, region->offset + offset, installed, count);
+		if (memcmp(installed, data, count)) {
+			errno = EINVAL;
+			die("slot identity recovery requires reinstalling the exact running ZWRT image");
+		}
+		data += count;
+		offset += count;
+		size -= count;
+	}
+}
+
 static size_t native_read_image(const char *path, const char *member, uint8_t *body,
 			       uint8_t *header, size_t header_len, size_t limit,
-			       uint32_t *payload_crc)
+			       uint32_t *payload_crc, const struct installed_region *region)
 {
 	uint8_t chunk[32 * 1024];
 	uint32_t crc = 0xffffffffu;
@@ -1000,6 +1029,7 @@ static size_t native_read_image(const char *path, const char *member, uint8_t *b
 		die(path);
 	if (fread(header, 1, header_len, f) != header_len)
 		die("invalid native image header");
+	native_compare(region, 0, header, header_len);
 	if (body)
 		memcpy(body, header, header_len);
 	while (len < limit) {
@@ -1008,13 +1038,14 @@ static size_t native_read_image(const char *path, const char *member, uint8_t *b
 		count = fread(chunk, 1, count, f);
 		if (!count)
 			break;
+		native_compare(region, len, chunk, count);
 		if (payload_crc)
 			crc = crc32_update(crc, chunk, count);
 		if (body)
 			memcpy(body + len, chunk, count);
 		len += count;
 	}
-	if (fgetc(f) != EOF || ferror(f))
+	if ((region && len < region->size) || fgetc(f) != EOF || ferror(f))
 		die("invalid native image size or read failure");
 	fclose(f);
 	if (pid) {
@@ -1051,13 +1082,20 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check, bool e
 	uint64_t used;
 	uint32_t payload_crc, kernel_crc, serial;
 	struct mtd m;
+	struct installed_region existing_kernel, existing_root;
+	bool recover_identity;
 	int running = slot_index(running_slot_offset());
 
 	if (running < 0)
 		die("native upgrade cannot identify the running slot");
 	slot_state_read(running, &current);
 	slot_state_read(running ^ 1, &fallback);
-	if (!current.intact || current.identity != ID_OURS ||
+	/* Only a byte-identical native reinstall can repair the identity of
+	 * a running ZWRT payload carrying a factory display version.
+	 */
+	recover_identity = expanded && !rootfs && current.identity == ID_VENDOR &&
+		rd32(current.hdr, H_FW_SIZE) == header_offset;
+	if (!current.intact || (current.identity != ID_OURS && !recover_identity) ||
 	    memcmp(current.hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1) ||
 	    rd32(current.hdr, H_BOOT_INCLUDED) ||
 	    (rd32(current.hdr, H_FW_SIZE) != openwrt_header_offset &&
@@ -1077,7 +1115,20 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check, bool e
 	mtd_read(&m, openwrt_rootfs_offset, squashfs, sizeof(squashfs));
 	if (native_be32(uimage) != 0x27051956 || memcmp(squashfs, "hsqs", 4))
 		die("running slot does not contain an OpenWrt uImage and SquashFS");
-	close(m.fd);
+	if (recover_identity) {
+		uint64_t running_fs_size = rd32(squashfs, 40) | (uint64_t)rd32(squashfs, 44) << 32;
+		uint32_t running_kernel_size = native_be32(uimage + 12);
+
+		if (slot_scan(&m, NULL) != (long)header_offset ||
+		    rd32(current.hdr, H_SLOT_START) != slot_start[running] ||
+		    running_kernel_size < 1 || running_kernel_size > kmax - sizeof(uimage) ||
+		    running_fs_size < sizeof(squashfs) || running_fs_size >= rmax)
+			die("running slot geometry is invalid for identity recovery");
+		existing_kernel = (struct installed_region){&m, KERNEL_MAGIC_SIZE,
+							    running_kernel_size + sizeof(uimage)};
+		existing_root = (struct installed_region){&m, openwrt_rootfs_offset,
+							  (size_t)running_fs_size};
+	}
 
 	if (!check) {
 		p.body = p.data = malloc(p.body_len);
@@ -1091,7 +1142,8 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check, bool e
 
 	klen = native_read_image(kernel, rootfs ? NULL : expanded ? "sysupgrade-zte_zxhn-e2631-27m/kernel" :
 				 "sysupgrade-zte_zxhn-e2631/kernel",
-				 k, uimage, sizeof(uimage), kmax, &payload_crc);
+				 k, uimage, sizeof(uimage), kmax, &payload_crc,
+				 recover_identity ? &existing_kernel : NULL);
 	if (native_be32(uimage) != 0x27051956 ||
 	    native_be32(uimage + 12) != klen - sizeof(uimage) ||
 	    native_be32(uimage + 16) != 0x40008000 ||
@@ -1109,7 +1161,8 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check, bool e
 	rlen = native_read_image(rootfs ? rootfs : kernel,
 				 rootfs ? NULL : expanded ? "sysupgrade-zte_zxhn-e2631-27m/root" :
 				 "sysupgrade-zte_zxhn-e2631/root",
-				 rf, squashfs, sizeof(squashfs), rmax, NULL);
+				 rf, squashfs, sizeof(squashfs), rmax, NULL,
+				 recover_identity ? &existing_root : NULL);
 	if (memcmp(squashfs, "hsqs", 4))
 		die("native rootfs must be SquashFS");
 	used = rd32(squashfs, 40) | (uint64_t)rd32(squashfs, 44) << 32;
@@ -1118,6 +1171,12 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check, bool e
 	rend = ((size_t)used + block - 1) / block * block;
 	if (rend > rmax - block || rlen > rend)
 		die("native image leaves insufficient room for the internal overlay");
+	if (recover_identity) {
+		if (klen != existing_kernel.size || used != existing_root.size)
+			die("slot identity recovery requires the same kernel and SquashFS lengths");
+		puts("Slot identity recovery: native kernel and SquashFS match the installed image");
+	}
+	close(m.fd);
 
 	slot_open_or_die(&m, running, !check);
 	if (m.base || m.info.size != slot_span || m.info.erasesize != block)

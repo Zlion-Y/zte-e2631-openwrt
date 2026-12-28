@@ -119,18 +119,27 @@ static int zx_sp_header_valid(const uint8_t *hdr)
 	return zx_sp_crc32(hdr, ZX_SP_CRC_COVER) == zx_sp_rd32(hdr, ZX_SP_CRC_OFS);
 }
 
-/* Expanded layouts are accepted only from a ZWRT header whose on-flash
- * geometry agrees with the header's location.
+/* The display version is not a layout selector. The caller also verifies
+ * that the kernel and rootfs at the declared offsets have standard magic.
  */
 static inline int zx_sp_expanded_header_valid(const uint8_t *hdr,
 					      uint32_t base, uint32_t offset,
 					      uint32_t fs_delta)
 {
-	return zx_sp_header_valid(hdr) &&
-	       !memcmp(hdr + 0x10, "OpenWrt ZWRT", sizeof("OpenWrt ZWRT")) &&
+	const uint32_t file_prefix = 0x14 + ZX_SP_HDR_SIZE;
+	const uint32_t boot_marker = 32;
+	uint32_t fs_size = zx_sp_rd32(hdr, 0x40);
+
+	return fs_delta > boot_marker && offset > fs_delta &&
+	       zx_sp_header_valid(hdr) &&
+	       !memcmp(hdr + 0x6c, "ZXHN E2631 V1.0.0", sizeof("ZXHN E2631 V1.0.0") - 1) &&
+	       !zx_sp_rd32(hdr, 0x8c) &&
 	       zx_sp_rd32(hdr, 0x30) == offset &&
 	       zx_sp_rd32(hdr, 0x1f0) == base &&
-	       zx_sp_rd32(hdr, 0x40) <= offset - fs_delta;
+	       zx_sp_rd32(hdr, 0x34) == fs_delta - boot_marker &&
+	       zx_sp_rd32(hdr, 0x38) == file_prefix + boot_marker &&
+	       zx_sp_rd32(hdr, 0x44) == file_prefix + fs_delta &&
+	       fs_size >= ZX_SP_SQUASHFS_HEADER_SIZE && fs_size < offset - fs_delta;
 }
 
 /* Decide which slot is booting and whether the partition offsets must move.
