@@ -14,6 +14,11 @@ define Build/e2631-ram-uimage
 	rm -f $@.handoff.o $@.handoff $@.payload
 endef
 
+define Build/e2631-expanded-slot-tar
+	sh $(TOPDIR)/scripts/sysupgrade-tar.sh \
+		--board zte_zxhn-e2631-27m --kernel $(IMAGE_KERNEL) --rootfs $(IMAGE_ROOTFS) $@
+endef
+
 define Device/zte_zxhn-e2631
   DEVICE_MODEL := ZXHN E2631
   DEVICE_DTS := zx279128s-zte-zxhn-e2631-slot zx279128s-zte-zxhn-e2631
@@ -25,6 +30,6 @@ define Device/zte_zxhn-e2631
 	luci-theme-design luci-app-e2631-stock luci-i18n-e2631-stock-zh-cn libustream-mbedtls \
 	zmeshd luci-app-zmesh zmesh-agent
   IMAGES := sysupgrade.tar
-  IMAGE/sysupgrade.tar := sysupgrade-tar | append-metadata
+  IMAGE/sysupgrade.tar := e2631-expanded-slot-tar | append-metadata
 endef
 TARGET_DEVICES += zte_zxhn-e2631

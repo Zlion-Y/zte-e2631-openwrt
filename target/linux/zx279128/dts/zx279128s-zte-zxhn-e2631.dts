@@ -449,6 +449,7 @@
 			zte,slot1 = <0x02300000 0x01c00000>;
 			zte,fs-delta = <0x00400000>;
 			zte,hdr-delta = <0x01500000>;
+			zte,expanded-hdr-delta = <0x01b00000>;
 
 			partition@0 {
 				label = "bootloader";

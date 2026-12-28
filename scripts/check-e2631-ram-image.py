@@ -11,7 +11,7 @@ import zlib
 from pathlib import Path
 
 
-def validate_uimage(image, address, writable):
+def validate_uimage(image, address, writable, expanded=False):
     if len(image) < 64:
         raise ValueError("truncated uImage header")
     header = image[:64]
@@ -58,6 +58,12 @@ def validate_uimage(image, address, writable):
                     paths.extend(f"{node.rstrip('/')}/{child}" for child in children)
                     if not node.endswith("/partitions"):
                         continue
+                    if expanded:
+                        delta = subprocess.check_output([
+                            "fdtget", "-t", "x", str(dtb), node, "zte,expanded-hdr-delta"
+                        ], text=True).strip()
+                        if int(delta, 16) != 27 * 1024**2:
+                            raise ValueError("invalid expanded E2631 header offset")
                     for child in children:
                         part = f"{node}/{child}"
                         label = subprocess.check_output(["fdtget", str(dtb), part, "label"],
@@ -84,17 +90,24 @@ def validate(path):
         validate_uimage(path.read_bytes(), 0x42800040, False)
         return
 
-    prefix = "sysupgrade-zte_zxhn-e2631"
     with tarfile.open(path, "r:") as archive:
+        prefix = "sysupgrade-zte_zxhn-e2631"
+        expanded = f"{prefix}-27m/CONTROL" in archive.getnames()
+        if expanded:
+            prefix += "-27m"
+        control = archive.extractfile(f"{prefix}/CONTROL").read()
+        if control != f"BOARD={prefix.removeprefix('sysupgrade-')}\n".encode():
+            raise ValueError("unexpected E2631 sysupgrade board identifier")
         kernel = archive.getmember(f"{prefix}/kernel")
         rootfs = archive.getmember(f"{prefix}/root")
         if not kernel.isfile() or kernel.size > 4 * 1024**2 - 32:
             raise ValueError("slot kernel exceeds the E2631 kernel window")
-        if not rootfs.isfile() or rootfs.size > 17 * 1024**2 - 128 * 1024:
+        rootfs_window = (23 if expanded else 17) * 1024**2
+        if not rootfs.isfile() or rootfs.size > rootfs_window - 128 * 1024:
             raise ValueError("slot rootfs leaves insufficient internal overlay")
         if archive.extractfile(rootfs).read(4) != b"hsqs":
             raise ValueError("slot rootfs is not SquashFS")
-        validate_uimage(archive.extractfile(kernel).read(), 0x40008000, True)
+        validate_uimage(archive.extractfile(kernel).read(), 0x40008000, True, expanded)
 
 
 if __name__ == "__main__":

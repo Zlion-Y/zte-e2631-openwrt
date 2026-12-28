@@ -8,7 +8,13 @@ e2631_native_image() {
 	local mode="$1" image="$2"
 	local max_size=$((28 * 1024 * 1024))
 	[ "$(wc -c <"$image")" -le "$max_size" ] || return 1
-	"$E2631_FWSLOT" "$mode" "$image"
+	local control
+	control=$(tar -xOf "$image" sysupgrade-zte_zxhn-e2631-27m/CONTROL 2>/dev/null)
+	if [ "$control" = "BOARD=zte_zxhn-e2631-27m" ]; then
+		"$E2631_FWSLOT" "$mode" --27m "$image"
+	else
+		"$E2631_FWSLOT" "$mode" "$image"
+	fi
 }
 
 platform_check_image() {

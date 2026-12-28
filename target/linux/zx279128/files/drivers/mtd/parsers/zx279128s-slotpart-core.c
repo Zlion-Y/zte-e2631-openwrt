@@ -45,7 +45,8 @@ static const uint8_t zx_sp_inner_magic[16] = {
 struct zx_slotpart_in {
 	uint32_t base[2];	/* absolute flash offsets of slot 0 / slot 1 */
 	uint32_t fs_delta;	/* rootfs = base + delta (0x400000) */
-	uint32_t hdr_delta;	/* other header = base + delta (0x1500000) */
+	uint32_t hdr_delta;	/* original header offset */
+	uint32_t actual_hdr_delta[2];	/* validated header offset by slot */
 	int have_hdr[2];	/* 1: the 512 bytes read back; 0: unreadable */
 	uint8_t hdr[2][ZX_SP_HDR_SIZE];
 };
@@ -55,6 +56,7 @@ struct zx_slotpart_out {
 	int changed;		/* 1: rootfs/other-header offsets moved */
 	uint32_t rootfs_ofs;	/* absolute, valid when changed */
 	uint32_t other_hdr_ofs;
+	uint32_t rootfs_size;
 	const char *note;
 };
 
@@ -117,6 +119,20 @@ static int zx_sp_header_valid(const uint8_t *hdr)
 	return zx_sp_crc32(hdr, ZX_SP_CRC_COVER) == zx_sp_rd32(hdr, ZX_SP_CRC_OFS);
 }
 
+/* Expanded layouts are accepted only from a ZWRT header whose on-flash
+ * geometry agrees with the header's location.
+ */
+static inline int zx_sp_expanded_header_valid(const uint8_t *hdr,
+					      uint32_t base, uint32_t offset,
+					      uint32_t fs_delta)
+{
+	return zx_sp_header_valid(hdr) &&
+	       !memcmp(hdr + 0x10, "OpenWrt ZWRT", sizeof("OpenWrt ZWRT")) &&
+	       zx_sp_rd32(hdr, 0x30) == offset &&
+	       zx_sp_rd32(hdr, 0x1f0) == base &&
+	       zx_sp_rd32(hdr, 0x40) <= offset - fs_delta;
+}
+
 /* Decide which slot is booting and whether the partition offsets must move.
  * Always returns 0; the caller treats out->active < 0 as "keep the default".
  */
@@ -124,6 +140,7 @@ static int zx_slotpart_decide(const struct zx_slotpart_in *in,
 			      struct zx_slotpart_out *out)
 {
 	uint32_t serial[2] = { 0, 0 };
+	uint32_t delta;
 	int valid[2] = { 0, 0 }, s;
 
 	memset(out, 0, sizeof(*out));
@@ -147,15 +164,18 @@ static int zx_slotpart_decide(const struct zx_slotpart_in *in,
 	else
 		out->active = valid[0] ? 0 : 1;
 
-	if (out->active == 1) {
-		out->changed = 0;
+	delta = in->actual_hdr_delta[out->active];
+	if (!delta)
+		delta = in->hdr_delta;
+	out->rootfs_size = delta - in->fs_delta;
+	out->changed = out->active == 0 || delta != in->hdr_delta;
+	if (out->changed) {
+		out->rootfs_ofs = in->base[out->active] + in->fs_delta;
+		out->other_hdr_ofs = in->base[out->active] + delta;
+		out->note = "using the active slot's validated rootfs geometry";
+	} else {
 		out->note = "slot 1 is booting; the built-in layout already matches";
-		return 0;
 	}
-	out->changed = 1;
-	out->rootfs_ofs = in->base[0] + in->fs_delta;
-	out->other_hdr_ofs = in->base[0] + in->hdr_delta;
-	out->note = "slot 0 is booting; moving rootfs and the other system's header into slot 0";
 	return 0;
 }
 

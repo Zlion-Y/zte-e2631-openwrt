@@ -113,7 +113,8 @@ static int zx_slotpart_parse(struct mtd_info *master,
 	struct device_node *np, *flash;
 	u64 data_offset = 0;
 	int nr, i, ret;
-	u32 slot[2][2];
+	u32 slot[2][2], expanded = 0;
+	u8 expanded_hdr[ZX_SP_HDR_SIZE];
 
 	flash = mtd_get_of_node(master);
 	np = flash ? of_get_child_by_name(flash, "partitions") : NULL;
@@ -135,11 +136,19 @@ static int zx_slotpart_parse(struct mtd_info *master,
 		goto out_node;
 	}
 
+	of_property_read_u32(np, "zte,expanded-hdr-delta", &expanded);
+	if (expanded && (expanded <= in->hdr_delta ||
+	    !master->erasesize || !IS_ALIGNED(expanded, master->erasesize))) {
+		ret = -EINVAL;
+		goto out_node;
+	}
+
 	for (i = 0; i < 2; i++) {
 		u32 base = slot[i][0], size = slot[i][1];
 
 		if (!base || (u64)base + size > master->size ||
-		    size < ZX_SP_HDR_SIZE || in->hdr_delta > size - ZX_SP_HDR_SIZE) {
+		    size < ZX_SP_HDR_SIZE || in->hdr_delta > size - ZX_SP_HDR_SIZE ||
+		    expanded > size - ZX_SP_HDR_SIZE) {
 			ret = -EINVAL;
 			goto out_node;
 		}
@@ -160,7 +169,21 @@ static int zx_slotpart_parse(struct mtd_info *master,
 
 		ret = mtd_read(master, in->base[i] + in->hdr_delta, ZX_SP_HDR_SIZE, &retlen,
 			       in->hdr[i]);
-		in->have_hdr[i] = ret == 0 && retlen == ZX_SP_HDR_SIZE;
+		in->have_hdr[i] = (!ret || mtd_is_bitflip(ret)) && retlen == ZX_SP_HDR_SIZE;
+		if (expanded) {
+			ret = mtd_read(master, in->base[i] + expanded, sizeof(expanded_hdr),
+				       &retlen, expanded_hdr);
+			if ((!ret || mtd_is_bitflip(ret)) && retlen == sizeof(expanded_hdr) &&
+			    zx_sp_expanded_header_valid(expanded_hdr, in->base[i], expanded,
+							in->fs_delta) &&
+			    (!in->have_hdr[i] || !zx_sp_header_valid(in->hdr[i]) ||
+			     zx_sp_rd32(expanded_hdr, ZX_SP_SERIAL_OFS) >
+			     zx_sp_rd32(in->hdr[i], ZX_SP_SERIAL_OFS))) {
+				memcpy(in->hdr[i], expanded_hdr, sizeof(expanded_hdr));
+				in->have_hdr[i] = 1;
+				in->actual_hdr_delta[i] = expanded;
+			}
+		}
 		if (!in->have_hdr[i])
 			pr_info("slot %d header at %08x unreadable (%d)\n",
 				i, in->base[i], ret);
@@ -176,6 +199,7 @@ static int zx_slotpart_parse(struct mtd_info *master,
 				continue;
 			if (!strcmp(parts[i].label, "rootfs")) {
 				parts[i].ofs = dec.rootfs_ofs;
+				parts[i].size = dec.rootfs_size;
 				moved++;
 			}
 			if (!strcmp(parts[i].label, "slot1-header")) {

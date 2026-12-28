@@ -76,6 +76,7 @@
 static const uint32_t slot_start[2] = { 0x00700000, 0x02300000 };
 static const uint32_t slot_span = 0x01C00000;
 static const uint32_t openwrt_header_offset = 0x01500000;
+static const uint32_t expanded_header_offset = 0x01b00000;
 static const uint32_t openwrt_rootfs_offset = 0x00400000;
 
 /* Partition labels this tool expects in the board device tree. Looking up by
@@ -1032,18 +1033,19 @@ static size_t native_read_image(const char *path, const char *member, uint8_t *b
  * No vendor upload package is generated. The legacy boot CRC fields describe
  * the new payload; old data is left on the other slot and in userdata.
  */
-static int cmd_native(const char *kernel, const char *rootfs, bool check)
+static int cmd_native(const char *kernel, const char *rootfs, bool check, bool expanded)
 {
 	static const uint8_t marker[16] = {
 		0x33, 0x33, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xcc,
 		0x88, 0x88, 0x88, 0x88, 0xdd, 0xdd, 0xdd, 0xdd,
 	};
 	const size_t kmax = openwrt_rootfs_offset - KERNEL_MAGIC_SIZE;
-	const size_t rmax = openwrt_header_offset - openwrt_rootfs_offset;
+	const uint32_t header_offset = expanded ? expanded_header_offset : openwrt_header_offset;
+	const size_t rmax = header_offset - openwrt_rootfs_offset;
 	const size_t block = 0x20000;
 	const size_t kofs = OUTER_HDR_SIZE + VER_HDR_SIZE + KERNEL_MAGIC_SIZE;
 	struct slot_state current, fallback;
-	struct package p = { .body_len = openwrt_header_offset };
+	struct package p = { .body_len = header_offset };
 	uint8_t hdr[VER_HDR_SIZE], uimage[64], squashfs[96], *k = NULL, *rf = NULL;
 	size_t klen, rlen, rend;
 	uint64_t used;
@@ -1058,7 +1060,8 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 	if (!current.intact || current.identity != ID_OURS ||
 	    memcmp(current.hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1) ||
 	    rd32(current.hdr, H_BOOT_INCLUDED) ||
-	    rd32(current.hdr, H_FW_SIZE) != openwrt_header_offset ||
+	    (rd32(current.hdr, H_FW_SIZE) != openwrt_header_offset &&
+	     rd32(current.hdr, H_FW_SIZE) != expanded_header_offset) ||
 	    rd32(current.hdr, H_KERNEL_FILEOFS) != kofs ||
 	    rd32(current.hdr, H_FS_FILEOFS) != OUTER_HDR_SIZE + VER_HDR_SIZE + openwrt_rootfs_offset ||
 	    rd32(current.hdr, H_SLOT0) != slot_start[0] ||
@@ -1086,7 +1089,8 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 		memcpy(p.data, marker, sizeof(marker));
 	}
 
-	klen = native_read_image(kernel, rootfs ? NULL : "sysupgrade-zte_zxhn-e2631/kernel",
+	klen = native_read_image(kernel, rootfs ? NULL : expanded ? "sysupgrade-zte_zxhn-e2631-27m/kernel" :
+				 "sysupgrade-zte_zxhn-e2631/kernel",
 				 k, uimage, sizeof(uimage), kmax, &payload_crc);
 	if (native_be32(uimage) != 0x27051956 ||
 	    native_be32(uimage + 12) != klen - sizeof(uimage) ||
@@ -1103,7 +1107,8 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 		memset(k + klen, 0, kmax - klen);
 
 	rlen = native_read_image(rootfs ? rootfs : kernel,
-				 rootfs ? NULL : "sysupgrade-zte_zxhn-e2631/root",
+				 rootfs ? NULL : expanded ? "sysupgrade-zte_zxhn-e2631-27m/root" :
+				 "sysupgrade-zte_zxhn-e2631/root",
 				 rf, squashfs, sizeof(squashfs), rmax, NULL);
 	if (memcmp(squashfs, "hsqs", 4))
 		die("native rootfs must be SquashFS");
@@ -1119,12 +1124,13 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 		die("native upgrade requires a whole E2631 slot partition");
 	for (uint64_t pos = 0; pos < openwrt_rootfs_offset + rend; pos += block)
 		check_slot_block(&m, pos);
-	check_slot_block(&m, openwrt_header_offset);
+	check_slot_block(&m, header_offset);
 
 	if (!check) {
 		memcpy(hdr, current.hdr, sizeof(hdr));
 		memset(hdr + H_VERSION, 0, 32);
 		memcpy(hdr + H_VERSION, ZWRT_SLOT_VERSION, sizeof(ZWRT_SLOT_VERSION) - 1);
+		wr32(hdr, H_FW_SIZE, header_offset);
 		wr32(hdr, H_KERNEL_FILEOFS, kofs);
 		wr32(hdr, H_KERNEL_SIZE, kmax);
 		wr32(hdr, H_KERNEL_CRC, crc32(k, kmax));
@@ -1321,10 +1327,14 @@ int main(int argc, char **argv)
 	crc_init();
 	if (argc == 2 && !strcmp(argv[1], "userdata-state"))
 		return cmd_userdata_state();
-	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "native-check"))
-		return cmd_native(argv[2], argv[3], true);
-	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "native-upgrade"))
-		return cmd_native(argv[2], argv[3], false);
+	if ((argc == 3 || argc == 4) &&
+	    (!strcmp(argv[1], "native-check") || !strcmp(argv[1], "native-upgrade"))) {
+		bool check = !strcmp(argv[1], "native-check");
+
+		if (argc == 4 && !strcmp(argv[2], "--27m"))
+			return cmd_native(argv[3], NULL, check, true);
+		return cmd_native(argv[2], argv[3], check, false);
+	}
 	if (argc == 2 && !strcmp(argv[1], "upgrade-check"))
 		return cmd_upgrade_check();
 	if (argc == 2 && !strcmp(argv[1], "switch"))
@@ -1337,8 +1347,8 @@ int main(int argc, char **argv)
 		return cmd_info(true);
 
 	fprintf(stderr,
-		"usage: e2631-fwslot native-check <sysupgrade.tar>    verify the image and slot prerequisites\n"
-		"       e2631-fwslot native-upgrade <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
+		"usage: e2631-fwslot native-check [--27m] <sysupgrade.tar>    verify the image and slot prerequisites\n"
+		"       e2631-fwslot native-upgrade [--27m] <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
 		"       e2631-fwslot upgrade-check                  verify the factory fallback slot\n"
 		"       e2631-fwslot switch                         verify and select the other slot\n"
 		"       e2631-fwslot boot <0|1>                     verify and select the named slot\n"
