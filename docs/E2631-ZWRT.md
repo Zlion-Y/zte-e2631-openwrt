@@ -91,7 +91,8 @@ rootfs 区 17 MiB，47 MiB userdata 独立。升级保护对侧完整原厂槽�
 初始化，已存在的卷经过识别、长度与 UBIFS 检查才尝试挂载。
 初始化或挂载失败时，系统仍使用内置 JFFS2。已有 OP 卷的数据
 作为普通文件保留。保留 e2631-userdata-init --plan、--mount、
---unmount 和 --rebuild，以及 e2631-userdata-status 和
+--unmount 和 --rebuild，以及 e2631-userdata-status、
+首启只读诊断 e2631-userdata-firstboot 和
 e2631-nand-audit --scan 检查入口。--rebuild 从内置系统运行，
 需交互确认清空 47 MiB，然后逐块复检、隔离坏块并重建 UBIFS。
 FORESEE 样机已验证 ZWRT 原地升级，扩容和独立 userdata 使用

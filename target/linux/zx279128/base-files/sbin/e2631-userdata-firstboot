@@ -1,0 +1,29 @@
+#!/bin/sh
+# Read-only advisor for the independent E2631 userdata volume.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+status=$(/sbin/e2631-userdata-status)
+printf '%s\n' "$status"
+
+case "$status" in
+	*NO_PARTITION|*BAD_SIZE)
+		echo "PLAN: userdata is unavailable on this flash layout"
+		;;
+	*MOUNTED:*)
+		echo "PLAN: userdata is already mounted; the system uses its internal overlay"
+		;;
+	*READY:*)
+		echo "PLAN: use e2631-userdata-init --mount to open the existing volume"
+		;;
+	*NO_UBI_ATTACHED)
+		case "$(e2631-fwslot userdata-state)" in
+			blank) echo "PLAN: eligible for empty userdata initialization" ;;
+			ubi) echo "PLAN: use e2631-userdata-init --mount to check the existing volume" ;;
+			*) echo "PLAN: inspect userdata offline before attempting recovery" ;;
+		esac
+		;;
+	*)
+		echo "PLAN: back up accessible files before considering an offline rebuild"
+		;;
+esac
