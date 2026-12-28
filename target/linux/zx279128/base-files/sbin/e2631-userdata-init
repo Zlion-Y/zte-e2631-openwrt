@@ -94,6 +94,7 @@ else
 		die_noformat "could not detach userdata; check for mounted volumes"
 	# A restart during the scan must use the internal overlay. Only successful
 	# activation reenables extroot in its fstab.
+	uci -q delete e2631.storage.autoadopt_pending
 	if ! uci set e2631.storage.autoadopt=0 || ! uci commit e2631 ||
 	   ! uci set fstab.e2631_extroot.enabled=0 || ! uci commit fstab || ! sync; then
 		die_noformat "could not persist the internal overlay policy"

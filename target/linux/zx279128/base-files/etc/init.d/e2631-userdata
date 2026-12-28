@@ -96,11 +96,28 @@ start() {
 	grep -qs ' /overlay jffs2 rw[, ]' /proc/mounts || return 0
 	[ "$(uci -q get fstab.e2631_extroot.enabled)" != 1 ] || return 0
 	autoadopt || return 0
-	[ "$(e2631-fwslot userdata-state)" = blank ] || return 0
+	local state result pending
+	state=$(e2631-fwslot userdata-state) || return 1
+	pending=$(uci -q get e2631.storage.autoadopt_pending)
+	case "$state" in
+		blank)
+			if [ "$pending" != 1 ]; then
+				# Record that this boot observed blank flash before formatting.
+				uci set e2631.storage.autoadopt_pending=1 &&
+					uci commit e2631 && sync || return 1
+			fi
+			;;
+		ubi)
+			[ "$pending" = 1 ] || return 0
+			;;
+		*) return 0 ;;
+	esac
 
 	/sbin/e2631-userdata-init --auto >/dev/kmsg 2>&1 || return 1
 	activate
-	local result=$?
+	result=$?
 	ubidetach -d 0
-	return "$result"
+	[ "$result" = 0 ] || return "$result"
+	# Ensure the committed fstab survives before clearing the retry state.
+	sync && uci -q delete e2631.storage.autoadopt_pending && uci commit e2631
 }
