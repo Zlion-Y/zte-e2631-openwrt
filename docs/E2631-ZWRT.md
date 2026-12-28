@@ -63,6 +63,17 @@ packages_file，或用 add_packages 和 remove_packages 调整默认集合。
 本地可向 scripts/configure-firmware.py 传相同参数。产物在 Actions
 运行附件中下载，附最终配置、来源、构建记录和哈希。
 
+## 原厂首装
+
+首装以完整的 E2631 原厂系统为起点。已经安装 OP 的设备先备份
+配置和所需数据，再用现有 OP 的「切回原厂系统」进入完整原厂槽。
+如果原厂槽不可用，先按厂商提供的恢复流程恢复原厂系统。
+
+首装镜像与 ZWRT 的 sysupgrade.tar 是不同交付物。原厂首装须有
+厂商支持的安装入口和匹配当前设备的签发镜像，目前首装产物仍待
+确认。已经安装 ZWRT 的设备使用 sysupgrade -n 更新，更新前导出
+配置。
+
 ## 验收
 
 构建同时产出 initramfs.uImage 和 squashfs-sysupgrade.tar。
@@ -71,14 +82,14 @@ scripts/check-e2631-ram-image.py 检查 uImage、DTB、闪存分区权限
 验证。U-Boot 用 TFTP 将 initramfs.uImage 下载到 0x42800000，
 随后在同一地址执行 bootm。镜像在解压前停止 U-Boot 留下的以太网
 DMA，然后从 0x40008000 启动 Linux，保留完整的 256 MiB DDR
-地址范围。sysupgrade.tar 用于已经运行兼容 E2631 槽位工具的系统。
+地址范围。sysupgrade.tar 用于已安装的 E2631 ZWRT。
 
 当前持久化配方使用 OP 既有 28 MiB 双槽几何。内核区 4 MiB，
 rootfs 区 17 MiB，47 MiB userdata 独立。升级保护对侧完整原厂槽。
 切换基座时从干净的内部 overlay 开始。自动初始化从空白 userdata
 开始，在内部 JFFS2 记录初始化进度。重启后可继续已开始的初始化，
 只有匹配 ZWRT 标记的卷可激活为 overlay。旧 OP 卷需要单独核对后
-迁移。OP 迁移和 ZWRT 原地升级已在 FORESEE 样机验证。
+核对和备份。ZWRT 原地升级已在 FORESEE 样机验证。
 
 2.4 GHz 的速率和延迟、切回原厂及 ZMesh 已接入，放在独立验收轮。
 本轮重点是启动、路由、无线基本功能、刷入与 ZWRT 原地升级、

@@ -10,40 +10,10 @@
  * is checked by the bootloader, and CRC1 covers [0x00:0xa4] - which is before
  * the serial - so changing the serial never invalidates it.
  *
- * Images use the vendor upgrade package format, so one file installs from the
- * vendor web page or from OpenWrt sysupgrade, and the two systems can swap in
- * place.  Unlike the SR1010, an E2631 package carries no bootloader
- * (header +0x8c == 0) and its kernel extent is a plaintext uImage; only the
- * stock rootfs is AES-128-ECB at rest, and that decryption lives in the vendor
- * kernel's MTD read path, so a mainline kernel reads plain bytes.
- *
- * "switch" checks the other slot against the CRCs recorded in its header and
- * then rewrites only that header with a higher serial, so the next boot
- * selects it.  This is the way back to the vendor system without touching a
- * byte of its firmware body.
- *
- * Slot roles are NOT fixed by the slot number (v1.4, checklist P0-0): cspboot
- * boots "valid header CRC1 + higher serial, ties to slot 0", so the vendor
- * system and OpenWrt can sit in either slot and have swapped before
- * (known-issues ROOTFS-SLOT-ASSUMPTION, 2026-10-24).  Every write path judges
- * the TARGET SLOT BY ITS CONTENT, read from its version header:
- *
- *   - "upgrade <pkg>" rewrites the RUNNING slot in place - the other slot is
- *     the way back, so it must hold an intact vendor image (or
- *     --no-fallback-check must accept otherwise);
- *   - "install <pkg>" writes the OTHER slot - if that slot holds a vendor or
- *     unidentified image it is refused unless --replace-other-system is
- *     passed, and then the slot's first MiB is parked on userdata before any
- *     erase (no backup, no write);
- *   - "upgrade-check" runs the same two judgments without writing anything;
- *     sysupgrade calls it before services go down and again from the ramfs.
- *
- * The identity comes from the version string the header carries: "OpenWrt"
- * for this port (mkfactory --version since v1.3-r3), "V1.0.0." for the
- * vendor scheme.  Anything else is treated as another system - including the
- * pre-r3 builds of this port, which stamped the template's vendor string;
- * for those the guard asks for --replace-other-system, which is the
- * conservative answer.
+ * Native ZWRT upgrades rewrite the running ZWRT slot through sysupgrade,
+ * after checking the other slot contains an intact factory system.
+ * The slot header carries the exact ZWRT identifier used by the writer.
+ * The switch command checks and retitles the other slot for the next boot.
  *
  * Reads and writes stay inside the two slot windows.  Where the running system
  * maps a slot as one partition that partition is used; where it does not (the
@@ -100,6 +70,7 @@
 #define H_CRC2		0x1fc	/* CRC32 over [0x00:0x1fc] - covers the serial */
 
 #define PRODUCT		"ZXHN E2631 V1.0.0"
+#define ZWRT_SLOT_VERSION "OpenWrt ZWRT"
 
 /* The two firmware slots, by absolute offset in the whole flash. */
 static const uint32_t slot_start[2] = { 0x00700000, 0x02300000 };
@@ -113,10 +84,6 @@ static const uint32_t openwrt_rootfs_offset = 0x00400000;
  */
 static const char *slot_label[2] = { "slot0", "slot1" };
 
-static const uint8_t outer_magic[16] = {
-	0x99,0x99,0x99,0x99, 0x44,0x44,0x44,0x44,
-	0x55,0x55,0x55,0x55, 0xaa,0xaa,0xaa,0xaa,
-};
 static const uint8_t inner_magic[16] = {
 	0x33,0x33,0x33,0x33, 0x66,0x66,0x66,0x66,
 	0x99,0x99,0x99,0x99, 0xcc,0xcc,0xcc,0xcc,
@@ -670,72 +637,9 @@ static const char *slot_verify(struct mtd *m, const uint8_t *hdr)
 
 struct package {
 	uint8_t *data;
-	size_t size;
-	const uint8_t *hdr;
 	const uint8_t *body;
 	uint32_t body_len;
 };
-
-static void package_load(struct package *p, const char *path)
-{
-	FILE *f = fopen(path, "rb");
-	long size;
-	uint32_t hdr_ofs, body_ofs;
-
-	if (!f)
-		die(path);
-	fseek(f, 0, SEEK_END);
-	size = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	if (size < OUTER_HDR_SIZE + VER_HDR_SIZE)
-		errno = EINVAL, die("package too small");
-	p->data = malloc(size);
-	if (!p->data || fread(p->data, 1, size, f) != (size_t)size)
-		die("read package");
-	fclose(f);
-	p->size = size;
-
-	if (memcmp(p->data, outer_magic, 16))
-		errno = EINVAL, die("not an E2631 upgrade package (outer magic)");
-	hdr_ofs = 0x14 + rd32(p->data, 0x10);
-	body_ofs = hdr_ofs + VER_HDR_SIZE;
-	if (body_ofs > p->size)
-		errno = EINVAL, die("truncated header");
-	p->hdr = p->data + hdr_ofs;
-	p->body = p->data + body_ofs;
-	p->body_len = p->size - body_ofs;
-
-	if (memcmp(p->hdr + H_INNER_MAGIC, inner_magic, 16))
-		errno = EINVAL, die("bad version header magic");
-	if (crc32(p->hdr, H_CRC) != rd32(p->hdr, H_CRC) ||
-	    crc32(p->hdr, H_CRC2) != rd32(p->hdr, H_CRC2))
-		errno = EINVAL, die("header CRC mismatch");
-	if (strncmp((const char *)p->hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1))
-		errno = EINVAL, die("package is not for this product");
-	if (rd32(p->hdr, H_BOOT_INCLUDED))
-		errno = EINVAL, die("package wants to update the bootloader");
-	if (rd32(p->hdr, H_FW_SIZE) != p->body_len)
-		errno = EINVAL, die("body size mismatch");
-	if (rd32(p->hdr, H_SLOT0) != slot_start[0] ||
-	    rd32(p->hdr, H_SLOT1) != slot_start[1])
-		errno = EINVAL, die("package declares different slot addresses");
-
-	uint32_t koff = rd32(p->hdr, H_KERNEL_FILEOFS);
-	uint32_t ksz = rd32(p->hdr, H_KERNEL_SIZE);
-	uint32_t foff = rd32(p->hdr, H_FS_FILEOFS);
-	uint32_t fsz = rd32(p->hdr, H_FS_SIZE);
-
-	if ((uint64_t)koff + ksz > p->size || (uint64_t)foff + fsz > p->size)
-		errno = EINVAL, die("region outside package");
-	if (fsz >= 4 && !memcmp(p->data + foff, "hsqs", 4) &&
-	    (foff < body_ofs || foff - body_ofs != openwrt_rootfs_offset ||
-	     p->body_len != openwrt_header_offset))
-		errno = EINVAL, die("OpenWrt package conflicts with the E2631 slot geometry");
-	if (crc32(p->data + koff, ksz) != rd32(p->hdr, H_KERNEL_CRC))
-		errno = EINVAL, die("kernel CRC mismatch");
-	if (crc32(p->data + foff, fsz) != rd32(p->hdr, H_FS_CRC))
-		errno = EINVAL, die("rootfs CRC mismatch");
-}
 
 static int write_block(struct mtd *m, uint64_t ofs, const uint8_t *buf,
 		       uint8_t *readback)
@@ -977,22 +881,10 @@ static int retitle_slot(int slot, uint32_t serial)
 	return 0;
 }
 
-static int cmd_check(const char *path)
-{
-	struct package p;
-
-	package_load(&p, path);
-	free(p.data);
-	printf("ok: valid E2631 package for %s\n", PRODUCT);
-	return 0;
-}
-
-/* ---- Slot identity and the two write guards (v1.4, checklist P0-0) ----- */
-
 enum slot_identity {
 	ID_EMPTY,	/* nothing that reads back as a valid header */
 	ID_VENDOR,	/* "V1.0.0.*" - the factory scheme */
-	ID_OURS,	/* "OpenWrt ..." - this port since v1.3-r3 */
+	ID_OURS,	/* exact ZWRT slot identifier */
 	ID_UNKNOWN,	/* a valid header of some other provenance */
 };
 
@@ -1002,7 +894,7 @@ static enum slot_identity header_identity(const uint8_t *hdr)
 		return ID_EMPTY;
 	if (crc32(hdr, H_CRC) != rd32(hdr, H_CRC))
 		return ID_EMPTY;
-	if (!strncmp((const char *)hdr + H_VERSION, "OpenWrt", 7))
+	if (!memcmp(hdr + H_VERSION, ZWRT_SLOT_VERSION, sizeof(ZWRT_SLOT_VERSION)))
 		return ID_OURS;
 	if (!strncmp((const char *)hdr + H_VERSION, "V1.0.0.", 7))
 		return ID_VENDOR;
@@ -1051,234 +943,16 @@ static void slot_state_read(int s, struct slot_state *st)
 	close(m.fd);
 }
 
-/* install writes the OTHER slot.  An empty or own-image target is free game;
- * a vendor or unidentified one is another system - the only fallback this
- * board has - and goes only with the explicit replace flag (and a backup,
- * taken by the caller before the first erase).
- */
-static const char *install_guard(const struct slot_state *target, bool replace)
+static const char *upgrade_guard(const struct slot_state *other)
 {
-	switch (target->identity) {
-	case ID_EMPTY:
-	case ID_OURS:
-		return NULL;
-	case ID_VENDOR:
-	case ID_UNKNOWN:
-		if (!replace)
-			return "target slot holds another system; pass --replace-other-system "
-			       "to overwrite it (the slot head is backed up first)";
-		return NULL;
-	}
-	return NULL;
-}
-
-/* upgrade rewrites the RUNNING slot in place.  The other slot is the only
- * way back if this write goes bad, so it must be an intact vendor image -
- * unless --no-fallback-check accepted otherwise explicitly.
- */
-static const char *upgrade_guard(const struct slot_state *other, bool no_check)
-{
-	if (no_check)
-		return NULL;
 	if (!other->known)
-		return "the other slot cannot be read at all, and it is the only fallback "
-		       "if this write fails; pass --no-fallback-check to accept that";
+		return "cannot read the factory fallback slot";
 	if (other->identity != ID_VENDOR)
-		return "the other slot does not hold a vendor image, and it is the only "
-		       "fallback if this write fails; pass --no-fallback-check to accept that";
+		return "the other slot does not contain a factory system";
 	if (!other->intact)
-		return "the other slot holds a vendor header but its body does not verify, "
-		       "and it is the only fallback if this write fails; "
-		       "pass --no-fallback-check to accept that";
+		return "the factory fallback slot failed integrity verification";
 	return NULL;
 }
-
-/* Park a slot's first MiB on userdata before replacing another system with
- * it.  The vendor slot is the only rollback this board has, so a replacement
- * without a backup does not happen: any failure here is fatal to the write.
- */
-static void backup_slot_head(struct mtd *m, int slot, uint32_t serial)
-{
-	const char *dir = getenv("E2631_BACKUP_DIR");
-	char path[512], tmp[512], line[512], mp[400];
-	uint32_t bs = m->info.erasesize;
-	uint64_t left = 1024 * 1024;
-	uint8_t *buf;
-	FILE *f;
-	size_t n;
-
-	mp[0] = 0;
-	if (!dir || !*dir) {
-		/* the mountpoint of the userdata volume, from /proc/mounts */
-		f = fopen("/proc/mounts", "r");
-		if (f) {
-			while (fgets(line, sizeof(line), f))
-				if (strstr(line, "userdata") &&
-				    sscanf(line, "%*s %299s", mp) == 1 &&
-				    strcmp(mp, "userdata"))
-					break;
-			fclose(f);
-		}
-		if (!mp[0])
-			die("userdata is not mounted, so the other system cannot be "
-			    "backed up before it is replaced; initialize userdata first "
-			    "(or set E2631_BACKUP_DIR)");
-		dir = mp;
-	}
-	/* A bounded copy with PROVABLE fits for -Werror=format-truncation:
-	 * mountpoints are capped at 299 bytes when scanned from /proc/mounts,
-	 * an E2631_BACKUP_DIR at 300, so dirbuf (400) holds dir plus the 13
-	 * bytes of "/e2631-backup" with room; tmp/path (512) hold dirbuf plus
-	 * the "/slot%d-serial%u-head.bin" shape (~41 bytes worst case) - every
-	 * size relation below is one gcc can see.
-	 */
-	{
-		char dirbuf[400];
-		size_t dl;
-
-		dl = strlen(dir);
-		if (dl > 300)
-			die("backup directory path too long");
-		memcpy(dirbuf, dir, dl + 1);
-		if (dir == mp) {
-			memcpy(dirbuf + dl, "/e2631-backup", 14);
-			dl += 13;
-		}
-		mkdir(dirbuf, 0755);
-		snprintf(tmp, sizeof(tmp), "%s/slot%d-serial%u-head.bin.part",
-			 dirbuf, slot, serial);
-		snprintf(path, sizeof(path), "%s/slot%d-serial%u-head.bin",
-			 dirbuf, slot, serial);
-	}
-	buf = malloc(left);
-	if (!buf)
-		die("out of memory");
-	memset(buf, 0xff, left);
-	for (uint64_t ofs = 0; ofs < left; ofs += bs) {
-		size_t len = bs < left - ofs ? bs : left - ofs;
-
-		if (!mtd_bad(m, ofs) &&
-		    pread(m->fd, buf + ofs, len, slot_ofs(m, ofs)) != (ssize_t)len)
-			die("could not read the slot head for backup");
-	}
-	f = fopen(tmp, "wb");
-	if (!f)
-		die(tmp);
-	n = fwrite(buf, 1, left, f);
-	fclose(f);
-	free(buf);
-	if (n != left)
-		die("backup write came up short");
-	if (rename(tmp, path))
-		die("backup rename");
-	fprintf(stderr, "backed up slot %d head (1 MiB) to %s\n", slot, path);
-}
-
-/* The one write path behind install and upgrade.  `inplace` selects the
- * RUNNING slot (upgrade); otherwise the target is the other slot, with
- * another-system content going only through `replace` (and a backup).
- */
-static int cmd_write(const char *path, bool inplace, int want_slot,
-		     bool replace, bool no_fallback_check)
-{
-	struct package p;
-	struct slot_state states[2];
-	int target_slot, other_slot, idx, running;
-	struct mtd m;
-	uint8_t hdr[VER_HDR_SIZE];
-	uint32_t bs, serial;
-	const char *why;
-
-	package_load(&p, path);
-
-	running = slot_index(running_slot_offset());
-	if (inplace) {
-		if (running < 0)
-			errno = ENODEV, die("upgrade rewrites the running slot, but "
-				"cannot tell which slot is running, from /proc/cmdline or "
-				"from the rootfs partition");
-		target_slot = running;
-		other_slot = running ^ 1;
-	} else {
-		/*
-		 * The slot the running system reports is not always the slot whose bytes
-		 * it booted: after a header had been written into the wrong place, cspboot
-		 * validated slot 0's payload while recording slot 1 as the booted version,
-		 * and the derived "other slot" then pointed at the stock image. --slot
-		 * therefore exists to name the target outright.
-		 */
-		target_slot = want_slot >= 0 ? want_slot : (running < 0 ? -1 : running ^ 1);
-		other_slot = target_slot >= 0 ? target_slot ^ 1 : -1;
-		if (target_slot < 0)
-			errno = ENODEV, die("cannot tell which slot is running, from "
-				"/proc/cmdline or from the rootfs partition");
-	}
-
-	/*
-	 * Judge the target (install) or the fallback (upgrade) by CONTENT before
-	 * touching anything - slot roles are not fixed on this board.
-	 */
-	if (inplace)
-		slot_state_read(other_slot, &states[other_slot]);
-	else
-		slot_state_read(target_slot, &states[target_slot]);
-	why = inplace ? upgrade_guard(&states[other_slot], no_fallback_check)
-		      : install_guard(&states[target_slot], replace);
-	if (why) {
-		fprintf(stderr, "e2631-fwslot: slot %d currently holds: %s%s%s\n",
-			inplace ? other_slot : target_slot,
-			states[inplace ? other_slot : target_slot].known
-				? identity_name(states[inplace ? other_slot : target_slot].identity)
-				: "unreachable",
-			states[inplace ? other_slot : target_slot].intact ? " (intact)" : "",
-			states[inplace ? other_slot : target_slot].damage ? " (damaged body)" : "");
-		die(why);
-	}
-
-	idx = slot_open_or_die(&m, target_slot, true);
-	bs = m.info.erasesize;
-	if (bs < VER_HDR_SIZE || m.span % bs || m.span < bs || p.body_len > m.span - bs)
-		errno = ENOSPC, die("package larger than the slot");
-
-	/*
-	 * Replacing another system: park its head on userdata first - after the
-	 * erase below there is nothing left to back up.
-	 */
-	if (!inplace && states[target_slot].identity != ID_EMPTY &&
-	    states[target_slot].identity != ID_OURS) {
-		serial = max_serial() + 1;
-		if (rd32(states[target_slot].hdr, H_SERIAL) > serial)
-			serial = rd32(states[target_slot].hdr, H_SERIAL);
-		backup_slot_head(&m, target_slot, serial);
-	}
-
-	serial = max_serial() + 1;
-	/*
-	 * Honour a serial stamped into the package when it is higher: from the
-	 * vendor firmware max_serial() is not trustworthy (its 4.1.25 MTD stack
-	 * mis-reads blocks our kernel wrote, and it returned 16 for a slot that
-	 * held 18), and cspboot selects the slot with the higher serial.
-	 */
-	if (rd32(p.hdr, H_SERIAL) > serial)
-		serial = rd32(p.hdr, H_SERIAL);
-	memcpy(hdr, p.hdr, VER_HDR_SIZE);
-	wr32(hdr, H_SLOT_START, slot_start[target_slot]);
-	wr32(hdr, H_SERIAL, serial);
-	wr32(hdr, H_NEW, 1);
-	wr32(hdr, H_CRC2, crc32(hdr, H_CRC2));
-
-	fprintf(stderr, "flashing slot %d (mtd%d, %s), serial %u, body %#x\n",
-		target_slot, idx, inplace ? "in-place upgrade" : "install",
-		serial, p.body_len);
-
-	write_slot_image(&m, &p, hdr);
-	close(m.fd);
-	free(p.data);
-	printf("ok: slot %d now holds serial %u; reboot to run it\n",
-	       target_slot, serial);
-	return 0;
-}
-
 
 static uint32_t native_be32(const uint8_t *p)
 {
@@ -1381,7 +1055,7 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 		die("native upgrade cannot identify the running slot");
 	slot_state_read(running, &current);
 	slot_state_read(running ^ 1, &fallback);
-	if (!current.intact ||
+	if (!current.intact || current.identity != ID_OURS ||
 	    memcmp(current.hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1) ||
 	    rd32(current.hdr, H_BOOT_INCLUDED) ||
 	    rd32(current.hdr, H_FW_SIZE) != openwrt_header_offset ||
@@ -1389,15 +1063,8 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 	    rd32(current.hdr, H_FS_FILEOFS) != OUTER_HDR_SIZE + VER_HDR_SIZE + openwrt_rootfs_offset ||
 	    rd32(current.hdr, H_SLOT0) != slot_start[0] ||
 	    rd32(current.hdr, H_SLOT1) != slot_start[1])
-		die("native upgrade requires an intact existing E2631 OpenWrt slot");
-	/* E2631 OP 1.9.4 used its release tag in the slot header. Accept it
-	 * here, without changing how other commands classify unknown slots.
-	 */
-	if (current.identity != ID_OURS &&
-	    (memcmp(current.hdr + H_VERSION, "v1.9.4", 6) ||
-	     (current.hdr[H_VERSION + 6] && current.hdr[H_VERSION + 6] != '-')))
-		die("native upgrade requires an E2631 OpenWrt or ZWRT image");
-	if (upgrade_guard(&fallback, false))
+		die("native upgrade requires an intact existing E2631 ZWRT slot");
+	if (upgrade_guard(&fallback))
 		die("native upgrade requires an intact factory fallback slot");
 
 	slot_open_or_die(&m, running, false);
@@ -1457,7 +1124,7 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check)
 	if (!check) {
 		memcpy(hdr, current.hdr, sizeof(hdr));
 		memset(hdr + H_VERSION, 0, 32);
-		memcpy(hdr + H_VERSION, "OpenWrt ZWRT", sizeof("OpenWrt ZWRT") - 1);
+		memcpy(hdr + H_VERSION, ZWRT_SLOT_VERSION, sizeof(ZWRT_SLOT_VERSION) - 1);
 		wr32(hdr, H_KERNEL_FILEOFS, kofs);
 		wr32(hdr, H_KERNEL_SIZE, kmax);
 		wr32(hdr, H_KERNEL_CRC, crc32(k, kmax));
@@ -1497,7 +1164,7 @@ static int cmd_upgrade_check(void)
 		die("upgrade-check: cannot tell which slot is running, from "
 		    "/proc/cmdline or from the rootfs partition; refusing to update");
 	slot_state_read(running ^ 1, &states[running ^ 1]);
-	why = upgrade_guard(&states[running ^ 1], false);
+	why = upgrade_guard(&states[running ^ 1]);
 	if (why) {
 		fprintf(stderr, "e2631-fwslot: slot %d currently holds: %s%s%s\n",
 			running ^ 1,
@@ -1654,56 +1321,12 @@ int main(int argc, char **argv)
 	crc_init();
 	if (argc == 2 && !strcmp(argv[1], "userdata-state"))
 		return cmd_userdata_state();
-	if (argc == 3 && !strcmp(argv[1], "check"))
-		return cmd_check(argv[2]);
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "native-check"))
 		return cmd_native(argv[2], argv[3], true);
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "native-upgrade"))
 		return cmd_native(argv[2], argv[3], false);
 	if (argc == 2 && !strcmp(argv[1], "upgrade-check"))
 		return cmd_upgrade_check();
-	if (argc >= 3 && !strcmp(argv[1], "upgrade")) {
-		/* in-place on the running slot; the other slot must hold the
-		 * intact vendor fallback unless --no-fallback-check says no. */
-		bool nofb = false;
-
-		for (int i = 3; i < argc; i++) {
-			if (!strcmp(argv[i], "--no-fallback-check"))
-				nofb = true;
-			else
-				die("unknown upgrade option; see usage");
-		}
-		return cmd_write(argv[2], true, -1, false, nofb);
-	}
-	if (argc >= 3 && (!strcmp(argv[1], "install") || !strcmp(argv[1], "flash"))) {
-		/*
-		 * install names the OTHER slot by default; --slot names the target
-		 * outright for the case where the running slot the system reports is
-		 * not the slot whose payload it booted. Replacing another system is
-		 * a decision: --replace-other-system, after a head backup. The old
-		 * --allow-slot0 named a slot number; roles are not fixed here.
-		 */
-		int want = -1;
-		bool replace = false;
-
-		for (int i = 3; i < argc; i++) {
-			if (!strcmp(argv[i], "--replace-other-system"))
-				replace = true;
-			else if (!strcmp(argv[i], "--allow-slot0"))
-				die("--allow-slot0 is gone: slot roles are not fixed on this "
-				    "board; pass --replace-other-system to overwrite whatever "
-				    "the target slot holds");
-			else if (!strcmp(argv[i], "--slot") && i + 1 < argc)
-				want = atoi(argv[++i]);
-			else
-				die("unknown install option; see usage");
-		}
-		if (want < -1 || want > 1)
-			die("--slot takes 0 or 1");
-		if (!strcmp(argv[1], "flash"))
-			fprintf(stderr, "e2631-fwslot: note: 'flash' is now an alias of 'install'\n");
-		return cmd_write(argv[2], false, want, replace, false);
-	}
 	if (argc == 2 && !strcmp(argv[1], "switch"))
 		return cmd_switch();
 	if (argc == 3 && !strcmp(argv[1], "boot"))
@@ -1714,26 +1337,12 @@ int main(int argc, char **argv)
 		return cmd_info(true);
 
 	fprintf(stderr,
-		"usage: e2631-fwslot check <package.bin>    verify a package without writing\n"
-	"       e2631-fwslot native-check <sysupgrade.tar>  verify the native image and slots\n"
-	"       e2631-fwslot native-upgrade <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
-		"       e2631-fwslot upgrade-check         verify the in-place upgrade prerequisites\n"
-		"       e2631-fwslot upgrade <package.bin> [--no-fallback-check]\n"
-		"                                          rewrite the RUNNING slot in place\n"
-		"       e2631-fwslot install <package.bin> [--slot <0|1>] [--replace-other-system]\n"
-		"                                          write the other slot (flash = alias)\n"
-		"       e2631-fwslot switch                verify the other slot and make it the next boot\n"
-		"       e2631-fwslot boot <0|1>            same, naming the slot explicitly\n"
-		"       e2631-fwslot info [-j]             show both slots, -j as JSON\n"
-		"       e2631-fwslot userdata-state       inspect the 47 MiB userdata partition\n"
-		"\n"
-		"Slot roles are decided by the version-header serial, not the slot\n"
-		"number: cspboot starts the valid slot with the higher serial and\n"
-		"ties go to slot 0, so either slot can hold the vendor system.\n"
-		"'upgrade' rewrites the running slot in place and demands an intact\n"
-		"vendor image in the other slot as the way back; 'install' writes\n"
-		"the other slot and refuses to destroy a vendor or unidentified\n"
-		"image there without --replace-other-system, which parks the slot\n"
-		"head on userdata before the first erase.\n");
+		"usage: e2631-fwslot native-check <sysupgrade.tar>    verify the image and slot prerequisites\n"
+		"       e2631-fwslot native-upgrade <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
+		"       e2631-fwslot upgrade-check                  verify the factory fallback slot\n"
+		"       e2631-fwslot switch                         verify and select the other slot\n"
+		"       e2631-fwslot boot <0|1>                     verify and select the named slot\n"
+		"       e2631-fwslot info [-j]                      show both slots\n"
+		"       e2631-fwslot userdata-state                 inspect the userdata partition\n");
 	return 1;
 }
