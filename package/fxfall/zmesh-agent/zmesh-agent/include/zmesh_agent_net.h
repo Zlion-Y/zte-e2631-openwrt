@@ -17,6 +17,16 @@
 extern "C" {
 #endif
 
+#ifndef ZMESH_NO_WSC
+struct zmesh_wsc_l2_reassembly {
+	uint8_t data[16384];
+	uint64_t deadline_ms;
+	size_t len;
+	uint8_t next_fid;
+	uint8_t source[6];
+};
+#endif
+
 struct zmesh_agent_net {
 	int                l2_fd;
 	int                udp_fd;
@@ -39,6 +49,9 @@ struct zmesh_agent_net {
 	/* Off-stack packet buffers enforce -Wframe-larger-than=1536 safety */
 	uint8_t            rx_raw[1600];
 	uint8_t            tx_raw[1600];
+#ifndef ZMESH_NO_WSC
+	struct zmesh_wsc_l2_reassembly wsc_l2;
+#endif
 };
 
 void        zmesh_agent_net_init(struct zmesh_agent_net *net,
@@ -76,11 +89,22 @@ ssize_t     zmesh_agent_net_recv_l2(struct zmesh_agent_net *net,
 				    uint8_t src_mac_out[6],
 				    uint8_t *cmdu_out, size_t cmdu_cap);
 
+#ifndef ZMESH_NO_WSC
+/* Return a complete L2 WSC CMDU, or zero while collecting fragments. */
+size_t zmesh_agent_net_wsc_l2(struct zmesh_agent_net *net, const struct zmesh_agent_ctx *ag,
+			     const uint8_t src[6], const uint8_t **cmdu, size_t len, uint64_t now_ms);
+#endif
+
 /* Non-blocking receive of one CMDU from UDP "ZM19" (returns CMDU len, 0 ignore, -1 empty) */
 ssize_t     zmesh_agent_net_recv_udp(struct zmesh_agent_net *net,
 				     uint8_t src_al_mac_out[6],
 				     struct sockaddr_in *peer_out,
 				     uint8_t *cmdu_out, size_t cmdu_cap);
+
+/* Add transport-specific data after the core has handled the incoming CMDU. */
+zmesh_err_t zmesh_agent_net_l2_report(const struct zmesh_agent_net *net,
+				    const struct zmesh_agent_ctx *ag, const uint8_t src[6],
+				    const uint8_t *cmdu, uint8_t *reply, size_t cap, size_t *reply_len);
 
 /* Atomically write /tmp/zmesh-agent/status.json via .tmp + rename() */
 zmesh_err_t zmesh_agent_write_status_file(const struct zmesh_agent_ctx *ag,

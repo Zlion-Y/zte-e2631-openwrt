@@ -2,6 +2,7 @@
 # Load E2631 radios and then hand their configuration to ZWRT.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /lib/functions.sh
 . /lib/functions/e2631-wifi.sh
 
 defer=${1:-25}
@@ -10,6 +11,19 @@ pending=/etc/e2631-wifi-boot-pending
 
 log() { echo "e2631-wifi-boot: $*" > /dev/kmsg; }
 radio_ready() { iw phy 2>/dev/null | grep -q '^Wiphy'; }
+
+e2631_radio_power() {
+	local band txpower
+	config_get txpower "$1" txpower
+	[ -z "$txpower" ] || return 0
+	config_get band "$1" band
+	case "$band" in
+		2g) txpower=20 ;;
+		5g) txpower=23 ;;
+		*) return 0 ;;
+	esac
+	uci set "wireless.$1.txpower=$txpower"
+}
 
 case "$defer" in ''|*[!0-9]*) exit 2 ;; esac
 [ ! -e /etc/e2631-wifi-noautoload ] || exit 0
@@ -34,6 +48,9 @@ fi
 
 rm -f "$pending"
 wifi config
+config_load wireless
+config_foreach e2631_radio_power wifi-device
+uci commit wireless
 e2631_wifi_seed_bssids || log "could not derive default AP MACs"
 wifi reload
 log "MT7916 ready"

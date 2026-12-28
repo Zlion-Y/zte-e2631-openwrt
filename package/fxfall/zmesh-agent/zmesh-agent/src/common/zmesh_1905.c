@@ -981,6 +981,80 @@ static void put_topo_device_id(struct zmesh_cmdu_writer *w,
 	(void)zmesh_cmdu_put_tlv(w, ZMESH_TLV_DEVICE_ID, dev_id, (uint16_t)sizeof(dev_id));
 }
 
+zmesh_err_t zmesh_1905_build_higher_layer_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid, const uint8_t al_mac[6],
+					     const char *name, const char *vendor, const char *model,
+					     const struct zmesh_1905_interface_addresses *addresses)
+{
+	struct zmesh_cmdu_writer w;
+	const uint8_t profile = 1U; /* IEEE 1905.1a */
+	static const uint8_t zero[16] = {0};
+
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_HIGHER_LAYER_RESP, mid,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, al_mac, 6U);
+	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_1905_PROFILE, &profile, 1U);
+	put_topo_device_id(&w, name, vendor, model);
+	if (memcmp(addresses->ipv4, zero, 4U)) {
+		uint8_t ipv4[17] = {1}; /* One interface. Address origin is unknown. */
+
+		memcpy(ipv4 + 1U, addresses->mac, 6U);
+		ipv4[7] = 1U;
+		memcpy(ipv4 + 9U, addresses->ipv4, 4U);
+		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_IPV4, ipv4, sizeof(ipv4));
+	}
+	if (addresses->ipv6_count || memcmp(addresses->ipv6_link_local, zero, 16U)) {
+		uint8_t ipv6[24 + 4 * 33] = {1};
+		size_t count = addresses->ipv6_count < 4U ? addresses->ipv6_count : 4U;
+
+		memcpy(ipv6 + 1U, addresses->mac, 6U);
+		memcpy(ipv6 + 7U, addresses->ipv6_link_local, 16U);
+		ipv6[23] = (uint8_t)count;
+		for (size_t i = 0; i < count; i++)
+			memcpy(ipv6 + 25U + i * 33U, addresses->ipv6[i], 16U);
+		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_IPV6, ipv6, (uint16_t)(24U + count * 33U));
+	}
+	return zmesh_cmdu_finish(&w, out_len);
+}
+
+zmesh_err_t zmesh_1905_build_link_metric_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid, const uint8_t local_al[6], const uint8_t peer_al[6],
+					     uint8_t requested, const struct zmesh_1905_ethernet_metrics *metrics)
+{
+	struct zmesh_cmdu_writer w;
+	uint8_t value[41] = {0};
+
+	if (requested > 2U)
+		return ZMESH_ERR_INVAL;
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_LINK_METRIC_RESP, mid,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	if (!metrics) {
+		const uint8_t invalid_neighbor = 0;
+		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_LINK_METRIC_RESULT, &invalid_neighbor, 1U);
+		return zmesh_cmdu_finish(&w, out_len);
+	}
+	memcpy(value, local_al, 6U);
+	memcpy(value + 6U, peer_al, 6U);
+	memcpy(value + 12U, metrics->local_mac, 6U);
+	memcpy(value + 18U, metrics->peer_mac, 6U);
+	put_be16(value + 24U, metrics->rate_mbps >= 1000U ? 1U : 0U);
+	if (requested != 1U) {
+		put_be32(value + 27U, metrics->tx_errors);
+		put_be32(value + 31U, metrics->tx_packets);
+		put_be16(value + 35U, metrics->rate_mbps);
+		put_be16(value + 37U, 100U); /* The sampled Ethernet carrier is up. */
+		put_be16(value + 39U, metrics->rate_mbps);
+		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_TX_LINK_METRIC, value, sizeof(value));
+	}
+	if (requested != 0U) {
+		put_be32(value + 26U, metrics->rx_errors);
+		put_be32(value + 30U, metrics->rx_packets);
+		value[34] = 0xFFU; /* Ethernet does not report RSSI. */
+		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_RX_LINK_METRIC, value, 35U);
+	}
+	return zmesh_cmdu_finish(&w, out_len);
+}
+
 static size_t put_bss_entry(uint8_t *p, const uint8_t bssid[6], const char *ssid)
 {
 	size_t slen = strnlen(ssid, 32U);
@@ -1283,7 +1357,7 @@ zmesh_err_t zmesh_1905_build_ap_cap_report(uint8_t *buf, size_t cap, size_t *out
 					   size_t radio_count)
 {
 	struct zmesh_cmdu_writer w;
-	uint8_t ap_cap = 0xC0U; /* Unassociated STA link metrics on/off-chan capable */
+	uint8_t ap_cap = 0U;
 	/* FG-MIR-035 verified Profile-2 AP Cap layout: [0]=max_prio,[1]=0,[2]=cap_bits(KiB=0x40),[3]=max_vids */
 	uint8_t p2_cap[4] = { 0U, 0U, 0x40U, 8U };
 	size_t i;
@@ -1295,6 +1369,25 @@ zmesh_err_t zmesh_1905_build_ap_cap_report(uint8_t *buf, size_t cap, size_t *out
 	for (i = 0U; radios && i < radio_count && i < ZMESH_MAX_RADIOS; ++i)
 		put_radio_caps(&w, &radios[i]);
 	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_PROFILE2_AP_CAP, p2_cap, 4U);
+	return zmesh_cmdu_finish(&w, out_len);
+}
+
+zmesh_err_t zmesh_1905_build_chan_pref_report(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid, const struct zmesh_radio_ir *radios,
+					     size_t radio_count)
+{
+	struct zmesh_cmdu_writer w;
+
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_CHAN_PREF_REPORT, mid,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	for (size_t i = 0; radios && i < radio_count && i < ZMESH_MAX_RADIOS; i++) {
+		uint8_t pref[7] = {0}; /* Operating classes are advertised by AP Capabilities. */
+
+		if (radios[i].aux_iot || zmesh_mac_is_zero(radios[i].ruid))
+			continue;
+		memcpy(pref, radios[i].ruid, 6U);
+		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_CHAN_PREF, pref, sizeof(pref));
+	}
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
@@ -1565,12 +1658,18 @@ zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
 /* ---------------- WSC 2.0 M1-M2 (Optional -DZMESH_NO_WSC) ---------------- */
 #ifndef ZMESH_NO_WSC
 
+#define WSC_ATTR_ASSOC_STATE       0x1002U
 #define WSC_ATTR_AUTH_TYPE         0x1003U
 #define WSC_ATTR_AUTH_TYPE_FLAGS   0x1004U
 #define WSC_ATTR_AUTHENTICATOR     0x1005U
+#define WSC_ATTR_CONFIG_METHODS    0x1008U
+#define WSC_ATTR_CONFIG_ERROR      0x1009U
+#define WSC_ATTR_CONN_TYPE_FLAGS   0x100DU
 #define WSC_ATTR_CREDENTIAL        0x100EU
 #define WSC_ATTR_ENCR_TYPE         0x100FU
 #define WSC_ATTR_ENCR_TYPE_FLAGS   0x1010U
+#define WSC_ATTR_DEVICE_NAME       0x1011U
+#define WSC_ATTR_DEV_PASSWORD_ID   0x1012U
 #define WSC_ATTR_ENCR_SETTINGS     0x1018U
 #define WSC_ATTR_ENROLLEE_NONCE    0x101AU
 #define WSC_ATTR_KEY_WRAP_AUTH     0x101EU
@@ -1578,11 +1677,14 @@ zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
 #define WSC_ATTR_MANUFACTURER      0x1021U
 #define WSC_ATTR_MSG_TYPE          0x1022U
 #define WSC_ATTR_MODEL_NAME        0x1023U
+#define WSC_ATTR_MODEL_NUMBER      0x1024U
 #define WSC_ATTR_NETWORK_KEY       0x1027U
+#define WSC_ATTR_OS_VERSION        0x102DU
 #define WSC_ATTR_PUBLIC_KEY        0x1032U
 #define WSC_ATTR_REGISTRAR_NONCE   0x1039U
 #define WSC_ATTR_RF_BANDS          0x103CU
 #define WSC_ATTR_SERIAL_NUMBER     0x1042U
+#define WSC_ATTR_STATE             0x1044U
 #define WSC_ATTR_SSID              0x1045U
 #define WSC_ATTR_UUID_E            0x1047U
 #define WSC_ATTR_UUID_R            0x1048U
@@ -1591,6 +1693,11 @@ zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
 #define WSC_ZMESH_RADIO_CFG        0x02U	/* vendor extension, see wsc_parse_radio_cfg() */
 #define WSC_ZMESH_ACL              0x03U	/* the same, see wsc_parse_acl() */
 #define WSC_ATTR_VERSION           0x104AU
+#define WSC_ATTR_PRIMARY_DEV_TYPE  0x1054U
+
+#define WSC_CONFIG_ETHERNET        0x0002U
+#define WSC_CONNECTION_ESS        0x01U
+#define WSC_STATE_UNCONFIGURED     0x01U
 
 #define WSC_MSG_M1                 0x04U
 #define WSC_MSG_M2                 0x05U
@@ -1681,11 +1788,16 @@ void zmesh_wsc_session_clear(struct zmesh_wsc_session *sess)
 zmesh_err_t zmesh_wsc_build_m1_cmdu(struct zmesh_wsc_session *sess,
 				    const uint8_t al_mac[6], const uint8_t ruid[6],
 				    const struct zmesh_radio_ir *radio,
+				    uint8_t rf_bands,
 				    uint16_t mid,
 				    const struct zmesh_ext_caps_msg *opt_ext,
 				    uint8_t *buf, size_t cap, size_t *out_len)
 {
 	static const uint8_t wfa_ext_v2[6] = { 0x00, 0x37, 0x2A, 0x00, 0x01, 0x20 };
+	static const uint8_t ap_device_type[8] = { 0, 6, 0, 0x50, 0xF2, 4, 0, 1 };
+	static const uint8_t os_version[4] = { 0x80, 0, 0, 0 };
+	const char *serial = g_wsc_serial[0] ? g_wsc_serial : "0";
+	uint16_t model_len = (uint16_t)strnlen(g_wsc_model, 32U);
 	uint8_t uuid_e[16];
 	struct zmesh_cmdu_writer w;
 	size_t off = 0U;
@@ -1712,14 +1824,27 @@ zmesh_err_t zmesh_wsc_build_m1_cmdu(struct zmesh_wsc_session *sess,
 			  sess->dh_pub, ZMESH_MODP1536_LEN) ||
 	    !wsc_put_u16(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_AUTH_TYPE_FLAGS, 0x0063U) ||
 	    !wsc_put_u16(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_ENCR_TYPE_FLAGS, 0x0009U) ||
+	    !wsc_put_u8(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_CONN_TYPE_FLAGS, WSC_CONNECTION_ESS) ||
+	    !wsc_put_u16(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_CONFIG_METHODS, WSC_CONFIG_ETHERNET) ||
+	    !wsc_put_u8(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_STATE, WSC_STATE_UNCONFIGURED) ||
 	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_MANUFACTURER,
 			  g_wsc_vendor, (uint16_t)strlen(g_wsc_vendor)) ||
 	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_MODEL_NAME,
-			  g_wsc_model, (uint16_t)strlen(g_wsc_model)) ||
-	    (g_wsc_serial[0] &&
-	     !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_SERIAL_NUMBER,
-			   g_wsc_serial, (uint16_t)strlen(g_wsc_serial))) ||
-	    !wsc_put_u8(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_RF_BANDS, 0x03U) ||
+			  g_wsc_model, model_len) ||
+	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_MODEL_NUMBER,
+			  g_wsc_model, model_len) ||
+	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_SERIAL_NUMBER,
+			  serial, (uint16_t)strlen(serial)) ||
+	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_PRIMARY_DEV_TYPE,
+			  ap_device_type, sizeof(ap_device_type)) ||
+	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_DEVICE_NAME,
+			  g_wsc_model, model_len) ||
+	    !wsc_put_u8(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_RF_BANDS, rf_bands) ||
+	    !wsc_put_u16(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_ASSOC_STATE, 0U) ||
+	    !wsc_put_u16(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_DEV_PASSWORD_ID, 0U) ||
+	    !wsc_put_u16(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_CONFIG_ERROR, 0U) ||
+	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_OS_VERSION,
+			  os_version, sizeof(os_version)) ||
 	    !wsc_put_attr(sess->m1_raw, sizeof(sess->m1_raw), &off, WSC_ATTR_VENDOR_EXT,
 			  wfa_ext_v2, sizeof(wfa_ext_v2))) {
 		return ZMESH_ERR_NOSPC;

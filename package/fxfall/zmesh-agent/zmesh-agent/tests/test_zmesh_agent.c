@@ -8,6 +8,7 @@
  *     + 2PC rollback when talking to zmeshd
  */
 #include "zmesh_agent.h"
+#include "zmesh_agent_net.h"
 #include "zmesh_crypto.h"
 
 #include <assert.h>
@@ -131,12 +132,14 @@ static void test_commercial_easymesh_interop(void)
 	/* 3. Agent automatically emitted WSC M1 -> Commercial Controller replies with M2 */
 	{
 		struct zmesh_wsc_session *reg = calloc(1U, sizeof(*reg));
+		struct zmesh_agent_net *net = calloc(1U, sizeof(*net));
 		struct zmesh_intent_ir ctrl_intent;
 		const struct zmesh_tlv_span *wsc;
+		const uint8_t *complete;
 		uint8_t m2_cmdu[1536];
-		size_t m2_len = 0U;
+		size_t m2_len = 0U, first_len, last_len, complete_len;
 
-		assert(reg != NULL && rep_len > ZMESH_1905_HDR_LEN);
+		assert(reg != NULL && net != NULL && rep_len > ZMESH_1905_HDR_LEN);
 		assert(zmesh_cmdu_parse(reply, rep_len, &hdr, &tlvs) == ZMESH_OK);
 		assert(hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC);
 		wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
@@ -150,13 +153,30 @@ static void test_commercial_easymesh_interop(void)
 					       m2_cmdu, sizeof(m2_cmdu), &m2_len) == ZMESH_OK);
 
 		memset(g_last_ssid, 0, sizeof(g_last_ssid));
-		assert(zmesh_agent_handle_cmdu(ag, third_party_ctrl, m2_cmdu, m2_len,
+		first_len = ZMESH_1905_HDR_LEN + (m2_len - ZMESH_1905_HDR_LEN) / 2;
+		memcpy(tx, m2_cmdu, first_len);
+		tx[7] &= (uint8_t)~ZMESH_1905_FLAG_LAST_FRAG;
+		complete = tx;
+		assert(zmesh_agent_net_wsc_l2(net, ag, third_party_ctrl, &complete, first_len,
+					      zmesh_mono_ms()) == 0);
+		assert(ag->wsc_completed == 0U && g_last_ssid[0] == '\0');
+
+		last_len = ZMESH_1905_HDR_LEN + m2_len - first_len;
+		memcpy(tx, m2_cmdu, ZMESH_1905_HDR_LEN);
+		memcpy(tx + ZMESH_1905_HDR_LEN, m2_cmdu + first_len, last_len - ZMESH_1905_HDR_LEN);
+		tx[6] = 1U;
+		complete = tx;
+		complete_len = zmesh_agent_net_wsc_l2(net, ag, third_party_ctrl, &complete, last_len,
+						     zmesh_mono_ms());
+		assert(complete_len == m2_len);
+		assert(zmesh_agent_handle_cmdu(ag, third_party_ctrl, complete, complete_len,
 					       reply, sizeof(reply), &rep_len) == ZMESH_OK);
 		assert(ag->wsc_completed == 1U);
 		assert(strcmp(g_last_ssid, "ISP-EasyMesh-5G") == 0);
 		zmesh_wsc_session_clear(reg);
+		free(net);
 		free(reg);
-		printf("[PASS] Commercial EasyMesh R2 + WSC M1-M2 onboarding verified\n");
+		printf("[PASS] Commercial EasyMesh WSC with a fragmented M2 verified\n");
 	}
 #else
 	assert(rep_len == 0U);
@@ -1014,6 +1034,208 @@ static void test_waiting_radio_cfg(void)
 	printf("[PASS] Radio settings that waited: applied once, confirmed, not lost\n");
 }
 
+static void test_mesh_management_reports(void)
+{
+	static const uint8_t local[] = {2, 0, 0, 0, 0, 14};
+	static const uint8_t peer[] = {2, 0, 0, 0, 0, 2};
+	static const struct zmesh_1905_interface_addresses addresses = {
+		.mac = {2, 0, 0, 0, 0, 14}, .ipv4 = {192, 0, 2, 14},
+		.ipv6_link_local = {0xfe, 0x80}, .ipv6 = {{0x20, 1, 0xd, 0xb8}}, .ipv6_count = 1,
+	};
+	static const struct zmesh_1905_ethernet_metrics metrics = {
+		.local_mac = {2, 0, 0, 0, 0, 14}, .peer_mac = {2, 0, 0, 0, 0, 2},
+		.rate_mbps = 1000, .tx_packets = 42, .rx_packets = 73, .tx_errors = 1, .rx_errors = 2,
+	};
+	static const struct zmesh_radio_ir radio = {.ruid = {2, 0, 0, 0, 0, 3}};
+	static struct zmesh_tlv_index tlvs;
+	struct zmesh_cmdu_hdr hdr;
+	const struct zmesh_tlv_span *info;
+	uint8_t frame[512];
+	size_t len;
+
+	assert(zmesh_1905_build_higher_layer_resp(frame, sizeof(frame), &len, 31, local,
+						  "E2631", "ZWRT", "E2631", &addresses) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(frame, len, &hdr, &tlvs) == ZMESH_OK);
+	assert(hdr.msg_type == 0x000e && hdr.mid == 31);
+	info = zmesh_tlv_find(&tlvs, ZMESH_TLV_IPV4);
+	assert(info && info->len == 17 && info->val[7] == 1 &&
+	       memcmp(info->val + 9, addresses.ipv4, 4) == 0);
+	info = zmesh_tlv_find(&tlvs, ZMESH_TLV_IPV6);
+	assert(info && info->len == 57 && info->val[23] == 1 &&
+	       memcmp(info->val + 25, addresses.ipv6[0], 16) == 0);
+	info = zmesh_tlv_find(&tlvs, ZMESH_TLV_DEVICE_ID);
+	assert(info && info->len == 192);
+
+	assert(zmesh_1905_build_link_metric_resp(frame, sizeof(frame), &len, 32, local, peer, 2,
+						  &metrics) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(frame, len, &hdr, &tlvs) == ZMESH_OK);
+	assert(hdr.msg_type == 0x0006 && hdr.mid == 32);
+	info = zmesh_tlv_find(&tlvs, ZMESH_TLV_TX_LINK_METRIC);
+	assert(info && info->len == 41 && info->val[25] == 1 &&
+	       info->val[30] == 1 && info->val[34] == 42 &&
+	       info->val[39] == 3 && info->val[40] == 232);
+	info = zmesh_tlv_find(&tlvs, ZMESH_TLV_RX_LINK_METRIC);
+	assert(info && info->len == 35 && info->val[29] == 2 &&
+	       info->val[33] == 73 && info->val[34] == 0xff);
+
+	assert(ZMESH_CMDU_AP_CAP_QUERY == 0x8001);
+	assert(zmesh_1905_build_ap_cap_report(frame, sizeof(frame), &len, 33, &radio, 1) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(frame, len, &hdr, &tlvs) == ZMESH_OK && hdr.msg_type == 0x8002);
+	assert(zmesh_1905_build_chan_pref_report(frame, sizeof(frame), &len, 34, &radio, 1) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(frame, len, &hdr, &tlvs) == ZMESH_OK && hdr.msg_type == 0x8005);
+	info = zmesh_tlv_find(&tlvs, ZMESH_TLV_CHAN_PREF);
+	assert(info && info->len == 7 && memcmp(info->val, radio.ruid, 6) == 0);
+	puts("[PASS] Mesh management addresses, Ethernet metrics, AP capabilities and channel preferences");
+}
+
+#ifndef ZMESH_NO_WSC
+static zmesh_err_t profile1_mock_radios(struct zmesh_radio_ir *radios, size_t cap, size_t *count,
+				       char *vendor, size_t vendor_cap, char *model, size_t model_cap)
+{
+	assert(cap >= 2);
+	(void)vendor;
+	(void)vendor_cap;
+	(void)model;
+	(void)model_cap;
+	for (uint8_t band = 0; band < 2; band++) {
+		memset(&radios[band], 0, sizeof(radios[band]));
+		radios[band].band = band;
+		radios[band].ruid[0] = 2;
+		radios[band].ruid[5] = band + 1;
+	}
+	*count = 2;
+	return ZMESH_OK;
+}
+
+static void test_profile1_radio_onboarding(void)
+{
+	static uint8_t request[1536], reply[1536];
+	struct zmesh_agent_ctx *ag = calloc(1, sizeof(*ag));
+	struct zmesh_wsc_session *reg = calloc(1, sizeof(*reg));
+	struct zmesh_agent_backend_ops ops = g_mock_backend;
+	const uint8_t ctrl[] = {2, 0, 0, 0, 1, 1};
+	const uint8_t role = ZMESH_1905_ROLE_REGISTRAR;
+	const uint8_t profile = ZMESH_MAP_PROFILE_R1;
+	struct zmesh_tlv_index tlvs;
+	struct zmesh_cmdu_writer writer;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_intent_ir intent = {0};
+	size_t len, reply_len;
+
+	assert(ag && reg);
+	ops.probe_radios = profile1_mock_radios;
+	ops.apply_intent = split_mock_apply;
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &ops) == ZMESH_OK);
+	assert(zmesh_agent_refresh_telemetry(ag) == ZMESH_OK);
+	memcpy(intent.ssid, "Profile1", sizeof("Profile1"));
+	memcpy(intent.passphrase, "profile-one-test", sizeof("profile-one-test"));
+	intent.akm_mask = ZMESH_AKM_PSK2;
+	g_split_seen_cnt = 0;
+
+	for (uint8_t band = 0; band < 2; band++) {
+		const struct zmesh_tlv_span *wsc, *ruid;
+		bool matching_rf_bands = false, has_config_methods = false;
+
+		zmesh_cmdu_init(&writer, request, sizeof(request), ZMESH_CMDU_AP_AUTOCFG_RESP, 20 + band,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&writer, ZMESH_TLV_SUPPORTED_ROLE, &role, 1) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&writer, ZMESH_TLV_SUPPORTED_FREQ_BAND, &band, 1) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&writer, ZMESH_TLV_MULTIAP_PROFILE, &profile, 1) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&writer, &len) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, ctrl, request, len, reply, sizeof(reply), &reply_len) ==
+		       ZMESH_OK);
+		assert(zmesh_cmdu_parse(reply, reply_len, &hdr, &tlvs) == ZMESH_OK);
+		ruid = zmesh_tlv_find(&tlvs, ZMESH_TLV_AP_RADIO_ID);
+		wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+		assert(ruid && ruid->len == 6 && memcmp(ruid->val, ag->radios[band].ruid, 6) == 0);
+		assert(wsc);
+		for (size_t off = 0; off + 4U <= wsc->len;) {
+			const uint8_t *attr = wsc->val + off;
+			size_t size = ((size_t)attr[2] << 8) | attr[3];
+
+			assert(off + 4U + size <= wsc->len);
+			if (attr[0] == 0x10 && attr[1] == 0x3c && size == 1)
+				matching_rf_bands = attr[4] == (1U << band);
+			if (attr[0] == 0x10 && attr[1] == 0x08 && size == 2)
+				has_config_methods = true;
+			off += 4U + size;
+		}
+		assert(matching_rf_bands && has_config_methods);
+		assert(zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, reg) == ZMESH_OK);
+		assert(zmesh_wsc_build_m2_cmdu(reg, ruid->val, &intent, hdr.mid, NULL,
+					       request, sizeof(request), &len) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, ctrl, request, len, reply, sizeof(reply), &reply_len) ==
+		       ZMESH_OK);
+		assert(g_split_seen_cnt == (size_t)band + 1 && g_split_seen[band].band_mask == (1U << band));
+		assert(zmesh_agent_needs_search(ag) == (band == 0));
+		zmesh_wsc_session_clear(reg);
+	}
+	free(reg);
+	free(ag);
+	puts("[PASS] Profile 1 sends and applies WSC separately for 2.4 GHz and 5 GHz");
+}
+
+static void test_wsc_l2_reassembly(void)
+{
+	static const uint8_t controller[6] = {2, 0, 0, 0, 0, 1};
+	static const uint8_t other[6] = {2, 0, 0, 0, 0, 2};
+	static uint8_t first[1022] = {0, 0, 0, ZMESH_CMDU_AP_AUTOCFG_WSC, 0, 4, 0, 0,
+				      ZMESH_TLV_WSC, 0x03, 0xf0};
+	static uint8_t last[1022] = {0, 0, 0, ZMESH_CMDU_AP_AUTOCFG_WSC, 0, 4, 1,
+				     ZMESH_1905_FLAG_LAST_FRAG, ZMESH_TLV_WSC, 0x03, 0xf0};
+	static const uint8_t split_first[] = {0, 0, 0, ZMESH_CMDU_AP_AUTOCFG_WSC, 0, 5, 0, 0,
+					      ZMESH_TLV_WSC, 0, 5, 0xab, 0, 0, 0};
+	static const uint8_t split_last[] = {0, 0, 0, ZMESH_CMDU_AP_AUTOCFG_WSC, 0, 5, 1,
+					     ZMESH_1905_FLAG_LAST_FRAG, 0xcd, 0, 0, 0};
+	static struct zmesh_tlv_index tlvs;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_agent_net *net = calloc(1, sizeof(*net));
+	struct zmesh_agent_ctx *ag = calloc(1, sizeof(*ag));
+	const uint8_t *cmdu;
+	size_t len;
+
+	assert(ag && net);
+	ag->controller_pinned = true;
+	memcpy(ag->controller_mac, controller, sizeof(controller));
+	ag->wsc.active = true;
+	ag->wsc_inflight_until_ms = 12000;
+	memset(first + 11, 0xa1, 1008);
+	memset(last + 11, 0xb2, 1008);
+
+	cmdu = first;
+	assert(zmesh_agent_net_wsc_l2(net, ag, controller, &cmdu, sizeof(first), 1) == 0);
+	cmdu = last;
+	assert(zmesh_agent_net_wsc_l2(net, ag, other, &cmdu, sizeof(last), 2) == 0);
+	len = zmesh_agent_net_wsc_l2(net, ag, controller, &cmdu, sizeof(last), 3);
+	assert(len > ZMESH_1905_MTU);
+	assert(zmesh_cmdu_parse(cmdu, len, &hdr, &tlvs) == ZMESH_OK);
+	assert(hdr.mid == 4 && hdr.fid == 0 && (hdr.flags & ZMESH_1905_FLAG_LAST_FRAG));
+	assert(tlvs.count == 2 && tlvs.items[0].len == 1008 && tlvs.items[1].len == 1008);
+	assert(tlvs.items[0].val[1007] == 0xa1 && tlvs.items[1].val[1007] == 0xb2);
+
+	cmdu = split_first;
+	assert(zmesh_agent_net_wsc_l2(net, ag, controller, &cmdu, sizeof(split_first), 6) == 0);
+	cmdu = split_last;
+	len = zmesh_agent_net_wsc_l2(net, ag, controller, &cmdu, sizeof(split_last), 7);
+	assert(zmesh_cmdu_parse(cmdu, len, &hdr, &tlvs) == ZMESH_OK);
+	assert(tlvs.count == 1 && tlvs.items[0].len == 5 && tlvs.items[0].val[4] == 0xcd);
+
+	cmdu = split_first;
+	assert(zmesh_agent_net_wsc_l2(net, ag, controller, &cmdu, sizeof(split_first), 10) == 0);
+	cmdu = split_last;
+	assert(zmesh_agent_net_wsc_l2(net, ag, controller, &cmdu, sizeof(split_last), 4011) == 0);
+
+	last[6] = 0;
+	cmdu = last;
+	assert(zmesh_agent_net_wsc_l2(net, ag, controller, &cmdu, sizeof(last), 4012) == sizeof(last));
+	assert(cmdu == last);
+	free(net);
+	free(ag);
+	puts("[PASS] Ethernet WSC fragments, controller match, timeout and single frame");
+}
+#endif
+
 int main(void)
 {
 	test_zero_backend_base();
@@ -1021,7 +1243,10 @@ int main(void)
 	test_zmesh_ext_auto_upgrade_and_2pc();
 	test_controller_pin_timeout();
 	test_needs_search();
+	test_mesh_management_reports();
 #ifndef ZMESH_NO_WSC
+	test_wsc_l2_reassembly();
+	test_profile1_radio_onboarding();
 	test_renew_one_wsc();
 #endif
 	test_split_band_ft_reapply();

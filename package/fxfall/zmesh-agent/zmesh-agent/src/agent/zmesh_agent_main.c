@@ -499,19 +499,29 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 		} else if (l2_slot >= 0 && (pfds[l2_slot].revents & POLLIN) != 0) {
 			for (;;) {
 				uint8_t src_mac[6];
+				const uint8_t *cmdu = g_rx_cmdu;
 				size_t rep_len = 0U;
+				zmesh_err_t rc;
 				ssize_t clen = zmesh_agent_net_recv_l2(net, src_mac,
 								       g_rx_cmdu,
 								       sizeof(g_rx_cmdu));
 				if (clen < 0)
 					break;
+#ifndef ZMESH_NO_WSC
+				clen = (ssize_t)zmesh_agent_net_wsc_l2(net, ag, src_mac, &cmdu,
+								     (size_t)clen, zmesh_mono_ms());
+#endif
 				if (clen == 0)
 					continue;
-				if (zmesh_agent_handle_cmdu(ag, src_mac,
-							    g_rx_cmdu, (size_t)clen,
-							    g_tx_cmdu, sizeof(g_tx_cmdu),
-							    &rep_len) == ZMESH_OK &&
-				    rep_len >= ZMESH_1905_HDR_LEN) {
+				rc = zmesh_agent_handle_cmdu(ag, src_mac, cmdu, (size_t)clen,
+							     g_tx_cmdu, sizeof(g_tx_cmdu), &rep_len);
+				if (rc == ZMESH_OK)
+					rc = zmesh_agent_net_l2_report(net, ag, src_mac, cmdu,
+								      g_tx_cmdu, sizeof(g_tx_cmdu), &rep_len);
+				if (ag->verbose && cmdu != g_rx_cmdu)
+					fprintf(stderr, "zmesh-agent: WSC reassembly length=%zd status=%d\n",
+						clen, rc);
+				if (rc == ZMESH_OK && rep_len >= ZMESH_1905_HDR_LEN) {
 					(void)zmesh_agent_net_send_cmdu(net, ag->al_mac,
 									src_mac, g_tx_cmdu,
 									rep_len, false);

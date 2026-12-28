@@ -146,6 +146,9 @@ struct zmesh_agent_ctx {
 
 #ifndef ZMESH_NO_WSC
 	struct zmesh_wsc_session              wsc;
+	bool                                 wsc_per_radio;
+	uint8_t                              wsc_radio_band;
+	uint8_t                              wsc_bands_pending;
 #endif
 	/* Wireless backhaul settings of the last M2 (none: mode wired) */
 	bool                                  backhaul_capable;

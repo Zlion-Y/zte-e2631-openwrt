@@ -137,7 +137,7 @@ static void test_t1_ieee1905_standard_tlvs_and_wsc(void)
 	assert(ZMESH_1905_BAND_6G            == 0x04U);
 
 	/* Counter-proof Bug #2: WSC M1 contains 0x85 Basic Caps + 0x11 WSC TLV + M2 decrypts */
-	assert(zmesh_wsc_build_m1_cmdu(&enr, al, ruid, NULL, 7U, NULL,
+	assert(zmesh_wsc_build_m1_cmdu(&enr, al, ruid, NULL, 0x03U, 7U, NULL,
 				       m1_cmdu, sizeof(m1_cmdu), &m1_len) == ZMESH_OK);
 	assert(zmesh_cmdu_parse(m1_cmdu, m1_len, &hdr, &tlvs) == ZMESH_OK);
 	assert(!zmesh_tlv_find(&tlvs, ZMESH_TLV_AP_RADIO_BASIC_CAPS)); /* nothing known */
@@ -147,7 +147,7 @@ static void test_t1_ieee1905_standard_tlvs_and_wsc(void)
 	radio.max_txpower = 23;
 	radio.modes = ZMESH_MODE_BIT(ZMESH_GEN_HE, 0U) | ZMESH_MODE_BIT(ZMESH_GEN_HE, 2U);
 	radio.chans = 0x7FULL; /* 36..60 */
-	assert(zmesh_wsc_build_m1_cmdu(&enr, al, ruid, &radio, 7U, NULL,
+	assert(zmesh_wsc_build_m1_cmdu(&enr, al, ruid, &radio, 0x03U, 7U, NULL,
 				       m1_cmdu, sizeof(m1_cmdu), &m1_len) == ZMESH_OK);
 	assert(zmesh_cmdu_parse(m1_cmdu, m1_len, &hdr, &tlvs) == ZMESH_OK);
 	assert(hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC);

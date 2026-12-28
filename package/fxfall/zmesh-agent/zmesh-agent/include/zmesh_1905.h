@@ -27,13 +27,19 @@ extern "C" {
 #define ZMESH_CMDU_TOPO_QUERY           0x0002U
 #define ZMESH_CMDU_TOPO_RESPONSE        0x0003U
 #define ZMESH_CMDU_VENDOR_SPECIFIC      0x0004U
+#define ZMESH_CMDU_LINK_METRIC_QUERY    0x0005U
+#define ZMESH_CMDU_LINK_METRIC_RESP     0x0006U
 #define ZMESH_CMDU_AP_AUTOCFG_SEARCH    0x0007U
 #define ZMESH_CMDU_AP_AUTOCFG_RESP      0x0008U
 #define ZMESH_CMDU_AP_AUTOCFG_WSC       0x0009U
 #define ZMESH_CMDU_AP_AUTOCFG_RENEW     0x000AU
+#define ZMESH_CMDU_HIGHER_LAYER_QUERY   0x000DU
+#define ZMESH_CMDU_HIGHER_LAYER_RESP    0x000EU
 #define ZMESH_CMDU_1905_ACK             0x8000U
-#define ZMESH_CMDU_AP_CAP_QUERY         0x8002U
-#define ZMESH_CMDU_AP_CAP_REPORT        0x8003U
+#define ZMESH_CMDU_AP_CAP_QUERY         0x8001U
+#define ZMESH_CMDU_AP_CAP_REPORT        0x8002U
+#define ZMESH_CMDU_CHAN_PREF_QUERY      0x8004U
+#define ZMESH_CMDU_CHAN_PREF_REPORT     0x8005U
 #define ZMESH_CMDU_CHAN_SEL_REQ         0x8006U
 #define ZMESH_CMDU_CHAN_SEL_RESP        0x8007U
 #define ZMESH_CMDU_OPER_CHAN_REPORT     0x8008U
@@ -49,6 +55,11 @@ extern "C" {
 #define ZMESH_TLV_AL_MAC                0x01U
 #define ZMESH_TLV_MAC_ADDR              0x02U
 #define ZMESH_TLV_DEVICE_INFO           0x03U
+#define ZMESH_TLV_1905_NEIGHBOR         0x07U
+#define ZMESH_TLV_LINK_METRIC_QUERY     0x08U
+#define ZMESH_TLV_TX_LINK_METRIC        0x09U
+#define ZMESH_TLV_RX_LINK_METRIC        0x0AU
+#define ZMESH_TLV_LINK_METRIC_RESULT    0x0CU
 #define ZMESH_TLV_SEARCHED_ROLE         0x0DU
 #define ZMESH_TLV_AUTOCFG_FREQ_BAND     0x0EU
 #define ZMESH_TLV_SUPPORTED_ROLE        0x0FU
@@ -56,12 +67,16 @@ extern "C" {
 #define ZMESH_TLV_VENDOR_SPECIFIC       0x0BU
 #define ZMESH_TLV_WSC                   0x11U
 #define ZMESH_TLV_DEVICE_ID             0x15U
+#define ZMESH_TLV_IPV4                  0x17U
+#define ZMESH_TLV_IPV6                  0x18U
+#define ZMESH_TLV_1905_PROFILE          0x1AU
 #define ZMESH_TLV_SUPPORTED_SERVICE     0x80U
 #define ZMESH_TLV_SEARCHED_SERVICE      0x81U
 #define ZMESH_TLV_AP_RADIO_ID           0x82U
 #define ZMESH_TLV_AP_OPER_BSS           0x83U
 #define ZMESH_TLV_ASSOC_CLIENTS         0x84U
 #define ZMESH_TLV_AP_RADIO_BASIC_CAPS   0x85U
+#define ZMESH_TLV_CHAN_PREF             0x8BU
 #define ZMESH_TLV_CHAN_SEL_RESP         0x8EU
 #define ZMESH_TLV_OPER_CHAN_REPORT      0x8FU
 #define ZMESH_TLV_CLIENT_ASSOC_EVENT    0x92U
@@ -82,6 +97,7 @@ extern "C" {
 #define ZMESH_1905_BAND_6G              0x04U
 #define ZMESH_MAP_SVC_CONTROLLER        0x00U
 #define ZMESH_MAP_SVC_AGENT             0x01U
+#define ZMESH_MAP_PROFILE_R1            0x01U
 #define ZMESH_MAP_PROFILE_R2            0x02U
 
 /* ZMesh-Ext v1 (IEEE 802 LAA OUI 02:5A:4D) */
@@ -159,6 +175,24 @@ struct zmesh_cmdu_writer {
 	size_t   cap;
 	size_t   len;
 	bool     overflow;
+};
+
+struct zmesh_1905_interface_addresses {
+	uint8_t mac[6];
+	uint8_t ipv4[4];
+	uint8_t ipv6_link_local[16];
+	uint8_t ipv6[4][16];
+	size_t ipv6_count;
+};
+
+struct zmesh_1905_ethernet_metrics {
+	uint8_t local_mac[6];
+	uint8_t peer_mac[6];
+	uint16_t rate_mbps;
+	uint32_t tx_packets;
+	uint32_t rx_packets;
+	uint32_t tx_errors;
+	uint32_t rx_errors;
 };
 
 struct zmesh_ext_caps_msg {
@@ -259,6 +293,16 @@ const struct zmesh_tlv_span *
 
 /* Standard IEEE 1905.1 / EasyMesh R2 CMDU builders */
 zmesh_err_t zmesh_1905_build_ack(uint8_t *buf, size_t cap, size_t *out_len, uint16_t mid);
+zmesh_err_t zmesh_1905_build_higher_layer_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid, const uint8_t al_mac[6],
+					     const char *name, const char *vendor, const char *model,
+					     const struct zmesh_1905_interface_addresses *addresses);
+zmesh_err_t zmesh_1905_build_link_metric_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid, const uint8_t local_al[6], const uint8_t peer_al[6],
+					     uint8_t requested, const struct zmesh_1905_ethernet_metrics *metrics);
+zmesh_err_t zmesh_1905_build_chan_pref_report(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid, const struct zmesh_radio_ir *radios,
+					     size_t radio_count);
 zmesh_err_t zmesh_1905_build_discovery(uint8_t *buf, size_t cap, size_t *out_len,
 				       uint16_t mid, const uint8_t al_mac[6],
 				       const uint8_t if_mac[6],
@@ -326,6 +370,7 @@ void        zmesh_wsc_session_clear(struct zmesh_wsc_session *sess);
 zmesh_err_t zmesh_wsc_build_m1_cmdu(struct zmesh_wsc_session *sess,
 				    const uint8_t al_mac[6], const uint8_t ruid[6],
 				    const struct zmesh_radio_ir *radio, /* may be NULL */
+				    uint8_t rf_bands,
 				    uint16_t mid,
 				    const struct zmesh_ext_caps_msg *opt_ext,
 				    uint8_t *buf, size_t cap, size_t *out_len);

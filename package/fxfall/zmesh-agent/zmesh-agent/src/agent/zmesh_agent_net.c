@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -236,6 +237,9 @@ void zmesh_agent_net_close(struct zmesh_agent_net *net)
 	net->l2_active        = false;
 	net->udp_active       = false;
 	net->udp_connected_fd = false;
+#ifndef ZMESH_NO_WSC
+	net->wsc_l2.deadline_ms = 0U;
+#endif
 }
 
 bool zmesh_agent_net_check_reopen_l2(struct zmesh_agent_net *net,
@@ -257,6 +261,9 @@ bool zmesh_agent_net_check_reopen_l2(struct zmesh_agent_net *net,
 	}
 	net->ifindex   = 0;
 	net->l2_active = false;
+#ifndef ZMESH_NO_WSC
+	net->wsc_l2.deadline_ms = 0U;
+#endif
 	if (open_linux_l2_socket(net) == ZMESH_OK) {
 		if (ag && !zmesh_mac_is_zero(net->local_mac))
 			memcpy(ag->al_mac, net->local_mac, 6U);
@@ -407,6 +414,77 @@ ssize_t zmesh_agent_net_recv_l2(struct zmesh_agent_net *net,
 	return (ssize_t)clen;
 }
 
+#ifndef ZMESH_NO_WSC
+static size_t wsc_without_eom(const uint8_t *msg, size_t len)
+{
+	size_t pos = ZMESH_1905_HDR_LEN;
+
+	while (pos + 3U <= len) {
+		size_t tlv_len = ((size_t)msg[pos + 1U] << 8) | msg[pos + 2U];
+
+		if (msg[pos] == ZMESH_TLV_EOM && tlv_len == 0U)
+			return pos;
+		pos += 3U + tlv_len;
+	}
+	return len;
+}
+
+size_t zmesh_agent_net_wsc_l2(struct zmesh_agent_net *net, const struct zmesh_agent_ctx *ag,
+			     const uint8_t src[6], const uint8_t **cmdu, size_t len, uint64_t now_ms)
+{
+	struct zmesh_wsc_l2_reassembly *rx = &net->wsc_l2;
+	const uint8_t *frame = *cmdu;
+	uint8_t fid;
+	bool last;
+	size_t payload_len;
+
+	if (len < ZMESH_1905_HDR_LEN || frame[2] != 0U || frame[3] != ZMESH_CMDU_AP_AUTOCFG_WSC)
+		return len;
+	fid = frame[6];
+	last = (frame[7] & ZMESH_1905_FLAG_LAST_FRAG) != 0U;
+	if (fid == 0U && last)
+		return len;
+
+	/* Only one WSC exchange can be active with the selected controller. */
+	if (!ag->controller_pinned || ag->controller_pin_stale ||
+	    memcmp(src, ag->controller_mac, 6U) || !ag->wsc.active ||
+	    now_ms >= ag->wsc_inflight_until_ms)
+		return 0U;
+
+	if (fid == 0U) {
+		memcpy(rx->data, frame, ZMESH_1905_HDR_LEN);
+		memcpy(rx->source, src, sizeof(rx->source));
+		rx->len = ZMESH_1905_HDR_LEN;
+		rx->deadline_ms = now_ms + 4000U;
+		rx->next_fid = 0U;
+	}
+	if (now_ms >= rx->deadline_ms || memcmp(src, rx->source, sizeof(rx->source)) ||
+	    memcmp(frame, rx->data, 6U) || fid < rx->next_fid)
+		return 0U;
+
+	payload_len = len - ZMESH_1905_HDR_LEN;
+	if (fid != rx->next_fid || (!last && fid == UINT8_MAX) ||
+	    payload_len > sizeof(rx->data) - rx->len) {
+		rx->deadline_ms = 0U;
+		return 0U;
+	}
+
+	memcpy(rx->data + rx->len, frame + ZMESH_1905_HDR_LEN, payload_len);
+	rx->len += payload_len;
+	if (!last) {
+		/* Some controllers put an EOM TLV at the end of each fragment. */
+		rx->len = wsc_without_eom(rx->data, rx->len);
+		rx->next_fid++;
+		return 0U;
+	}
+
+	rx->deadline_ms = 0U;
+	rx->data[7] |= ZMESH_1905_FLAG_LAST_FRAG;
+	*cmdu = rx->data;
+	return rx->len;
+}
+#endif
+
 ssize_t zmesh_agent_net_recv_udp(struct zmesh_agent_net *net,
 				 uint8_t src_al_mac_out[6],
 				 struct sockaddr_in *peer_out,
@@ -450,6 +528,112 @@ ssize_t zmesh_agent_net_recv_udp(struct zmesh_agent_net *net,
 	memcpy(cmdu_out, cmdu, clen);
 	net->udp_rx++;
 	return (ssize_t)clen;
+}
+
+static void l2_interface_addresses(const struct zmesh_agent_net *net,
+				    struct zmesh_1905_interface_addresses *out)
+{
+	struct ifaddrs *interfaces, *ifa;
+
+	memcpy(out->mac, net->local_mac, 6U);
+	if (getifaddrs(&interfaces) != 0)
+		return;
+	for (ifa = interfaces; ifa; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_addr || strcmp(ifa->ifa_name, net->bridge))
+			continue;
+		if (ifa->ifa_addr->sa_family == AF_INET) {
+			const struct sockaddr_in *in = (const struct sockaddr_in *)ifa->ifa_addr;
+
+			memcpy(out->ipv4, &in->sin_addr, sizeof(out->ipv4));
+		} else if (ifa->ifa_addr->sa_family == AF_INET6) {
+			const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+
+			if (IN6_IS_ADDR_LINKLOCAL(&in6->sin6_addr))
+				memcpy(out->ipv6_link_local, &in6->sin6_addr, sizeof(out->ipv6_link_local));
+			else if (out->ipv6_count < sizeof(out->ipv6) / sizeof(out->ipv6[0]))
+				memcpy(out->ipv6[out->ipv6_count++], &in6->sin6_addr, sizeof(out->ipv6[0]));
+		}
+	}
+	freeifaddrs(interfaces);
+}
+
+static uint64_t l2_counter(const char *ifname, const char *property)
+{
+	char path[96];
+	unsigned long long value = 0;
+	FILE *file;
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s/%s", ifname, property);
+	file = fopen(path, "r");
+	if (file) {
+		if (fscanf(file, "%llu", &value) != 1)
+			value = 0;
+		fclose(file);
+	}
+	return value;
+}
+
+zmesh_err_t zmesh_agent_net_l2_report(const struct zmesh_agent_net *net,
+				    const struct zmesh_agent_ctx *ag, const uint8_t src[6],
+				    const uint8_t *cmdu, uint8_t *reply, size_t cap, size_t *reply_len)
+{
+	uint16_t type = ((uint16_t)cmdu[2] << 8) | cmdu[3];
+	uint16_t mid = ((uint16_t)cmdu[4] << 8) | cmdu[5];
+	uint64_t speed;
+
+	if (!ag->controller_pinned || memcmp(src, ag->controller_mac, 6U))
+		return ZMESH_OK;
+
+	if (type == ZMESH_CMDU_HIGHER_LAYER_QUERY) {
+		struct zmesh_1905_interface_addresses addresses = {0};
+
+		l2_interface_addresses(net, &addresses);
+		return zmesh_1905_build_higher_layer_resp(reply, cap, reply_len, mid, ag->al_mac,
+							  ag->dev_name, ag->vendor, ag->model, &addresses);
+	}
+	if (type != ZMESH_CMDU_LINK_METRIC_QUERY && type != ZMESH_CMDU_TOPO_QUERY)
+		return ZMESH_OK;
+
+	/* A physical Ethernet port reports its own negotiated speed. A bridge
+	 * or radio provides no speed here and cannot be classified as Ethernet.
+	 */
+	speed = l2_counter(net->bridge, "speed");
+	if (!speed || speed > UINT16_MAX || l2_counter(net->bridge, "carrier") != 1U)
+		return ZMESH_OK;
+
+	if (type == ZMESH_CMDU_TOPO_QUERY) {
+		struct zmesh_cmdu_writer writer;
+		uint8_t neighbor[13] = {0};
+
+		if (*reply_len < 3U || *reply_len > cap || cap - *reply_len < sizeof(neighbor) + 3U)
+			return ZMESH_OK;
+		memcpy(neighbor, net->local_mac, 6U);
+		memcpy(neighbor + 6U, ag->controller_mac, 6U);
+		writer = (struct zmesh_cmdu_writer){.buf = reply, .cap = cap, .len = *reply_len - 3U};
+		(void)zmesh_cmdu_put_tlv(&writer, ZMESH_TLV_1905_NEIGHBOR, neighbor, sizeof(neighbor));
+		return zmesh_cmdu_finish(&writer, reply_len);
+	}
+
+	const struct zmesh_tlv_span *query = zmesh_tlv_find(&ag->rx_tlvs, ZMESH_TLV_LINK_METRIC_QUERY);
+	struct zmesh_1905_ethernet_metrics metrics;
+	uint8_t requested;
+
+	if (!query || query->len < 2U || query->val[0] > 1U ||
+	    (query->val[0] == 1U && query->len < 8U))
+		return ZMESH_ERR_PARSE;
+	requested = query->val[query->len >= 8U ? 7U : 1U];
+	if (query->val[0] == 1U && memcmp(query->val + 1U, ag->controller_mac, 6U))
+		return zmesh_1905_build_link_metric_resp(reply, cap, reply_len, mid, ag->al_mac, src,
+							 requested, NULL);
+	memcpy(metrics.local_mac, net->local_mac, 6U);
+	memcpy(metrics.peer_mac, src, 6U);
+	metrics.rate_mbps = (uint16_t)speed;
+	metrics.tx_packets = (uint32_t)l2_counter(net->bridge, "statistics/tx_packets");
+	metrics.rx_packets = (uint32_t)l2_counter(net->bridge, "statistics/rx_packets");
+	metrics.tx_errors = (uint32_t)l2_counter(net->bridge, "statistics/tx_errors");
+	metrics.rx_errors = (uint32_t)l2_counter(net->bridge, "statistics/rx_errors");
+	return zmesh_1905_build_link_metric_resp(reply, cap, reply_len, mid, ag->al_mac, src,
+						 requested, &metrics);
 }
 
 static void ensure_dir_0700(const char *dir)

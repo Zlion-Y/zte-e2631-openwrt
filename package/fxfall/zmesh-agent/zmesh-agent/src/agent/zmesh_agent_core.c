@@ -479,8 +479,14 @@ static bool pin_blocks(const struct zmesh_agent_ctx *ag, const uint8_t src_mac[6
 static void pin_controller(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
 			   uint64_t now_ms)
 {
-	if (ag->controller_pinned && memcmp(ag->controller_mac, src_mac, 6U) != 0)
+	if (ag->controller_pinned && memcmp(ag->controller_mac, src_mac, 6U) != 0) {
 		ag->controller_new = true;
+#ifndef ZMESH_NO_WSC
+		ag->wsc_per_radio = false;
+		ag->wsc_radio_band = 0U;
+		ag->wsc_bands_pending = 0U;
+#endif
+	}
 	memcpy(ag->controller_mac, src_mac, 6U);
 	ag->controller_pinned    = true;
 	ag->controller_pin_stale = false;
@@ -524,6 +530,10 @@ void zmesh_agent_release_controller(struct zmesh_agent_ctx *ag)
 
 bool zmesh_agent_needs_search(const struct zmesh_agent_ctx *ag)
 {
+#ifndef ZMESH_NO_WSC
+	if (ag && ag->wsc_bands_pending)
+		return true;
+#endif
 	return ag && (!ag->configured || ag->controller_new || ag->config_due ||
 		      (ag->controller_pinned && ag->controller_pin_stale));
 }
@@ -573,8 +583,12 @@ void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 			zmesh_agent_expire_controller_pin(ag);
 	}
 	if (ag->config_due && now_ms > ag->config_due_ms &&
-	    now_ms - ag->config_due_ms >= ZMESH_AGENT_CONFIG_DUE_MS)
+	    now_ms - ag->config_due_ms >= ZMESH_AGENT_CONFIG_DUE_MS) {
 		ag->config_due = false;
+#ifndef ZMESH_NO_WSC
+		ag->wsc_bands_pending = 0U;
+#endif
+	}
 	if (ag->nr_due && now_ms >= ag->nr_due_ms)
 		(void)zmesh_agent_sync_neighbors(ag, ag->rx_nr_entries, ag->rx_nr_count, NULL, 0U);
 	if (ag->configured && !ag->controller_new && !ag->config_due && !ag->pending_2pc_armed &&
@@ -1081,6 +1095,61 @@ static void handle_assoc_ctrl_tlv(struct zmesh_agent_ctx *ag,
 	}
 }
 
+#ifndef ZMESH_NO_WSC
+static uint8_t wsc_profile1_bands(const struct zmesh_agent_ctx *ag)
+{
+	uint8_t bands = 0U;
+
+	for (size_t i = 0U; i < ag->radio_count; i++) {
+		const struct zmesh_radio_ir *radio = &ag->radios[i];
+
+		if (!radio->aux_iot && radio->band <= ZMESH_1905_BAND_5G)
+			bands |= (uint8_t)(1U << radio->band);
+	}
+	return bands;
+}
+
+static zmesh_err_t agent_wsc_m1(struct zmesh_agent_ctx *ag, uint8_t frequency_band,
+			       uint64_t now_ms, uint8_t *reply, size_t cap, size_t *len)
+{
+	struct zmesh_ext_caps_msg ext;
+	const struct zmesh_radio_ir *radio = ag->radio_count ? &ag->radios[0] : NULL;
+	const uint8_t *ruid;
+	uint8_t band = 0U;
+	zmesh_err_t rc;
+
+	if (ag->wsc_per_radio) {
+		if (frequency_band > ZMESH_1905_BAND_5G)
+			return ZMESH_OK;
+		band = (uint8_t)(1U << frequency_band);
+		if (!(ag->wsc_bands_pending & band))
+			return ZMESH_OK;
+		radio = NULL;
+		for (size_t i = 0U; i < ag->radio_count; i++) {
+			if (!ag->radios[i].aux_iot && ag->radios[i].band == frequency_band) {
+				radio = &ag->radios[i];
+				break;
+			}
+		}
+		if (!radio || zmesh_mac_is_zero(radio->ruid))
+			return ZMESH_OK;
+	}
+	ruid = radio && !zmesh_mac_is_zero(radio->ruid) ? radio->ruid : ag->al_mac;
+
+	fill_local_ext_caps(ag, &ext);
+	zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
+	rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ruid, radio,
+				    band ? band : 0x03U, ++ag->mid_seq, &ext,
+				    reply, cap, len);
+	if (rc == ZMESH_OK) {
+		ag->wsc_radio_band = band;
+		ag->wsc_inflight_until_ms = now_ms + 5000ULL;
+		ag->tx_frames++;
+	}
+	return rc;
+}
+#endif
+
 zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				    const uint8_t src_mac[6],
 				    const uint8_t *cmdu, size_t cmdu_len,
@@ -1158,20 +1227,16 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		if (ag->wsc.active && now_ms < ag->wsc_inflight_until_ms)
 			return ZMESH_OK;
 		if (reply_buf && reply_cap >= 512U) {
-			const uint8_t *ruid = (ag->radio_count > 0U &&
-					       !zmesh_mac_is_zero(ag->radios[0].ruid)) ?
-					      ag->radios[0].ruid : ag->al_mac;
-			fill_local_ext_caps(ag, &ext);
-			zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
-			rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ruid,
-						     ag->radio_count ? &ag->radios[0] : NULL,
-						     ++ag->mid_seq, &ext,
-						     reply_buf, reply_cap, reply_len);
-			if (rc == ZMESH_OK) {
-				ag->wsc_inflight_until_ms = now_ms + 5000ULL;
-				ag->tx_frames++;
-			}
-			return rc;
+			const struct zmesh_tlv_span *profile = zmesh_tlv_find(tlvs, ZMESH_TLV_MULTIAP_PROFILE);
+			const struct zmesh_tlv_span *freq = zmesh_tlv_find(tlvs, ZMESH_TLV_SUPPORTED_FREQ_BAND);
+			uint8_t band = freq && freq->len == 1U ? freq->val[0] : UINT8_MAX;
+
+			if (profile && profile->len == 1U && profile->val[0] == ZMESH_MAP_PROFILE_R1 &&
+			    wsc_profile1_bands(ag))
+				ag->wsc_per_radio = true;
+			if (ag->wsc_per_radio && !ag->wsc_bands_pending && zmesh_agent_needs_search(ag))
+				ag->wsc_bands_pending = wsc_profile1_bands(ag);
+			return agent_wsc_m1(ag, band, now_ms, reply_buf, reply_cap, reply_len);
 		}
 #endif
 		return ZMESH_OK;
@@ -1189,6 +1254,11 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 
 		set_config_due(ag, now_ms);
 
+#ifndef ZMESH_NO_WSC
+		if (ag->wsc_per_radio && memcmp(ag->controller_mac, src_mac, 6U) == 0 &&
+		    band <= ZMESH_1905_BAND_5G)
+			ag->wsc_bands_pending |= (uint8_t)((1U << band) & wsc_profile1_bands(ag));
+#endif
 		/* Debounce back-to-back Renews so in-flight WSC DH keypair is not overwritten */
 		if (ag->controller_pinned &&
 		    memcmp(ag->controller_mac, src_mac, 6U) == 0 &&
@@ -1198,22 +1268,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		pin_controller(ag, src_mac, now_ms);
 		ag->wsc_inflight_until_ms = 0ULL;
 #ifndef ZMESH_NO_WSC
-		if (reply_buf && reply_cap >= 512U) {
-			const uint8_t *ruid = (ag->radio_count > 0U &&
-					       !zmesh_mac_is_zero(ag->radios[0].ruid)) ?
-					      ag->radios[0].ruid : ag->al_mac;
-			fill_local_ext_caps(ag, &ext);
-			zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
-			rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ruid,
-						     ag->radio_count ? &ag->radios[0] : NULL,
-						     ++ag->mid_seq, &ext,
-						     reply_buf, reply_cap, reply_len);
-			if (rc == ZMESH_OK) {
-				ag->wsc_inflight_until_ms = now_ms + 5000ULL;
-				ag->tx_frames++;
-			}
-			return rc;
-		}
+		if (reply_buf && reply_cap >= 512U)
+			return agent_wsc_m1(ag, band, now_ms, reply_buf, reply_cap, reply_len);
 #endif
 		if (reply_buf && reply_cap >= 128U)
 			return zmesh_agent_build_autocfg_search(ag, band, reply_buf,
@@ -1246,6 +1302,13 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				last_err = rc;
 				continue;
 			}
+			if (ag->wsc_radio_band) {
+				if (intent.band_mask && !(intent.band_mask & ag->wsc_radio_band)) {
+					last_err = ZMESH_ERR_INVAL;
+					continue;
+				}
+				intent.band_mask = ag->wsc_radio_band;
+			}
 			if (applied == 0U) {
 				/* An authenticated M2 proves that the controller is still reached */
 				confirm_pending(ag);
@@ -1264,6 +1327,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			ag->pending_armed_ms = now_ms;
 			rc = zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf));
 			if (rc == ZMESH_OK) {
+				ag->wsc_bands_pending &= (uint8_t)~ag->wsc_radio_band;
 				/* WSC M2 has no 2PC_COMMIT phase from controller; disarm deadman immediately */
 				char cbuf[64] = "";
 				(void)zmesh_agent_confirm_2pc(ag, intent.tx_id, cbuf, sizeof(cbuf));
@@ -1292,6 +1356,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			return ZMESH_ERR_PARSE;
 		if (applied == 0U)
 			return last_err;
+		ag->wsc_radio_band = 0U;
 		zmesh_wsc_session_clear(&ag->wsc);
 		return ZMESH_OK;
 	}
@@ -1303,6 +1368,17 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		(void)zmesh_agent_refresh_telemetry(ag);
 		rc = zmesh_1905_build_ap_cap_report(reply_buf, reply_cap, reply_len,
 						    hdr.mid, ag->radios, ag->radio_count);
+		if (rc == ZMESH_OK)
+			ag->tx_frames++;
+		return rc;
+	}
+
+	if (hdr.msg_type == ZMESH_CMDU_CHAN_PREF_QUERY) {
+		if (!reply_buf || reply_cap == 0U)
+			return ZMESH_OK;
+		(void)zmesh_agent_refresh_telemetry(ag);
+		rc = zmesh_1905_build_chan_pref_report(reply_buf, reply_cap, reply_len,
+						      hdr.mid, ag->radios, ag->radio_count);
 		if (rc == ZMESH_OK)
 			ag->tx_frames++;
 		return rc;
