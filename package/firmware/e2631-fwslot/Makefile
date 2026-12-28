@@ -36,6 +36,8 @@ define Build/Compile
 endef
 
 define Package/e2631-fwslot/install
+	$(INSTALL_DIR) $(1)/etc/sysctl.d
+	$(INSTALL_DATA) ./files/90-e2631-conntrack.conf $(1)/etc/sysctl.d/
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/e2631-fwslot $(1)/usr/sbin/e2631-fwslot
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/e2631-nand-audit $(1)/usr/sbin/e2631-nand-audit
