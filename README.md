@@ -51,3 +51,4 @@
 - [@zwthys-cyber](https://github.com/zwthys-cyber) — 升级校验与 CI。
 - [@cubingmucus998](https://github.com/cubingmucus998/zte-zx279128s-recon) 和 [@cnjn](https://github.com/cnjn) — 设备树、分区与同平台驱动研究。
 - OpenWrt、Linux 和 mt76 的上游维护者。
+- ZWRT 上游维护者和贡献者。
