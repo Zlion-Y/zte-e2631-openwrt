@@ -6552,6 +6552,28 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
 	(void)snprintf(out + off, out_sz - off, "]}");
 }
 
+/* Publish the pairing deadline for local indicators, in monotonic seconds. */
+static void publish_pair_deadline(struct zmeshd_state *st)
+{
+	char path[sizeof(st->run_dir) + sizeof("/pair-until")];
+	char tmp[sizeof(path) + sizeof(".tmp")];
+	FILE *file;
+	int written;
+
+	(void)snprintf(path, sizeof(path), "%s/pair-until", st->run_dir);
+	if (!st->pair_until_ms) {
+		(void)unlink(path);
+		return;
+	}
+	(void)snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	file = fopen(tmp, "w");
+	if (!file)
+		return;
+	written = fprintf(file, "%llu\n", (unsigned long long)(st->pair_until_ms / 1000ULL));
+	if (fclose(file) || written < 0 || rename(tmp, path))
+		(void)unlink(tmp);
+}
+
 ZMESH_NOINLINE
 static void rpc_handle_pair(struct zmeshd_state *st, const char *req, char *resp, size_t resp_sz)
 {
@@ -6561,6 +6583,7 @@ static void rpc_handle_pair(struct zmeshd_state *st, const char *req, char *resp
 	(void)json_get_str(req, "action", act, sizeof(act));
 	if (strcmp(act, "stop") == 0) {
 		st->pair_until_ms = 0ULL;
+		publish_pair_deadline(st);
 		(void)snprintf(resp, resp_sz,
 			       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"pair_mode\":\"idle\",\"pair_remaining\":0}}\n");
 	} else {
@@ -6568,6 +6591,7 @@ static void rpc_handle_pair(struct zmeshd_state *st, const char *req, char *resp
 		size_t i;
 
 		st->pair_until_ms = now_ms + 120000ULL;
+		publish_pair_deadline(st);
 		send_periodic_discovery(st);
 		for (i = 0U; i < st->node_count; ++i)
 			send_topo_query_to(st, st->nodes[i].al_mac);
@@ -7297,6 +7321,7 @@ int main(int argc, char **argv)
 	}
 
 	set_run_dir(st);
+	publish_pair_deadline(st);
 
 	zmeshd_ir_register_builtins(&st->ir);
 	(void)zmeshd_ir_scan_module_dir(&st->ir, st->mod_dir);

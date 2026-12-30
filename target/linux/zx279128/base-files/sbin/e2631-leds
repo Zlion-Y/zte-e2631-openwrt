@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions/e2631-leds.sh
+
+e2631_led_init
+previous=
+while :; do
+	if [ -e "$E2631_LED_UPGRADE" ]; then
+		state=upgrade
+	else
+		state="$(e2631_led_network_state)"
+	fi
+	# The upgrade hook may start while status queries are in flight.
+	[ -e "$E2631_LED_UPGRADE" ] && state=upgrade
+	if [ "$state" != "$previous" ]; then
+		e2631_led_set "$state"
+		previous="$state"
+	fi
+	sleep 2
+done

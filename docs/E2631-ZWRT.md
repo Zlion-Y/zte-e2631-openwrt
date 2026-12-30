@@ -67,7 +67,10 @@ python3 scripts/package-e2631-slot26-components.py \
 默认采用 ZWRT 的 Design 与 Bootstrap 主题、LuCI 标准管理菜单和
 状态页。ZMesh 随镜像交付。系统菜单的「切回原厂系统」是 E2631
 专属入口，通过现有槽位校验证明对侧是完整原厂槽后才切换。
-RAM 预览只显示该入口的状态。其他 LuCI 插件从自定义构建选择。LAN、时区、防火墙、IPv6、无线配置和 LED 状态使用 ZWRT 默认流程。
+RAM 预览只显示该入口的状态。其他 LuCI 插件从自定义构建选择。
+面板灯在正常启动时快闪红色，启动后断网红色常亮、在线绿色常亮，
+WPS 或 Mesh 配对绿色闪烁，可识别的弱无线 Mesh 回程蓝色常亮，
+ZWRT 升级时三色同闪。弱信号使用 ZMesh 当前的 5 GHz RSSI 门限。
 
 ## 插件
 

@@ -100,10 +100,8 @@
 		 *   green solid = internet up,         blinking = WPS/MESH key pressed
 		 *   blue  solid = MESH satellite, weak signal
 		 *   all three blinking = software upgrade
-		 * The aliases below keep the boot/fault meaning intact, and differ where it
-		 * is useful: procd runs a slow heartbeat on green once the system is up
-		 * (stock shows solid green) and an upgrade blinks blue alone instead of all
-		 * three, so the two systems are tellable at a glance.
+		 * Board userspace keeps these meanings and distinguishes ZWRT with
+		 * a faster red blink during normal boot.
 		 */
 		led_red: led-red {
 			color = <LED_COLOR_ID_RED>;
