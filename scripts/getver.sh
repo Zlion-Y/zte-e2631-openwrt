@@ -39,6 +39,9 @@ try_git() {
 		[ -n "$ORIGIN" ] || ORIGIN="$(git rev-parse --verify --symbolic-full-name main@{u} 2>/dev/null)"
 		[ -n "$ORIGIN" ] || ORIGIN="$(git rev-parse --verify --symbolic-full-name refs/remotes/origin/openwrt-25.12 2>/dev/null)"
 		[ -n "$ORIGIN" ] || ORIGIN="$(git rev-parse --verify --symbolic-full-name refs/remotes/origin/master 2>/dev/null)"
+		# E2631 imports the ZWRT next baseline at this commit. Bundle and
+		# detached builds can resolve it without a particular remote name.
+		[ -n "$ORIGIN" ] || ORIGIN="$(git rev-parse --verify b3bbdd69ff3f9d1de95e8ab4d20d217a054fbe67^{commit} 2>/dev/null)"
 		REV="$(git rev-list ${REBOOT}..$GET_REV 2>/dev/null | wc -l | awk '{print $1}')"
 
 		if [ -n "$ORIGIN" ]; then
@@ -52,7 +55,7 @@ try_git() {
 			REV="${UPSTREAM_REV}+$((REV - UPSTREAM_REV))"
 		fi
 
-		REV="${REV:+r$REV-$(git log -n 1 --no-show-signature --format="%h" $UPSTREAM_BASE)}"
+		REV="${REV:+r$REV-$(git log -n 1 --no-show-signature --format="%h" "$GET_REV")}"
 
 		;;
 	esac
