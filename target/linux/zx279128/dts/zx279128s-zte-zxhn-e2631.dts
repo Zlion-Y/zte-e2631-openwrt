@@ -423,7 +423,7 @@
 		zte,volatile-bad-block-range = <0x03f00000 0x02f00000>;
 
 		/* HYF1GQ4UTACAE: 128 MiB, 2 KiB pages, 128 KiB erase blocks */
-		partitions {
+		e2631_partitions: partitions {
 			/*
 			 * zx279128s-slotpart (v1.4): this table is the SLOT-1
 			 * layout, and cspboot picks the boot slot by version

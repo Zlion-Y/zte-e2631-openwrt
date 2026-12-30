@@ -11,7 +11,7 @@ import zlib
 from pathlib import Path
 
 
-def validate_uimage(image, address, writable, expanded=False):
+def validate_uimage(image, address, writable, slot_mib=None):
     if len(image) < 64:
         raise ValueError("truncated uImage header")
     header = image[:64]
@@ -25,6 +25,8 @@ def validate_uimage(image, address, writable, expanded=False):
         raise ValueError("uImage payload CRC mismatch")
     if (load, entry) != (address, address) or header[28:32] != bytes((5, 2, 2, 0)):
         raise ValueError("unexpected uImage load address or image type")
+    if (header[32:64].split(b"\0", 1)[0] == b"E2631-slot26") != (slot_mib == 26):
+        raise ValueError("uImage name does not match the E2631 slot layout")
     zimage_offset = 0 if writable else 64
     if not writable and payload[:24] != bytes.fromhex(
         "083000e3 003249e3 00c0a0e3 00c083e5 4ff07ff5 090000ea"
@@ -58,7 +60,11 @@ def validate_uimage(image, address, writable, expanded=False):
                     paths.extend(f"{node.rstrip('/')}/{child}" for child in children)
                     if not node.endswith("/partitions"):
                         continue
-                    if expanded:
+                    properties = subprocess.check_output(["fdtget", "-p", str(dtb), node],
+                                                         text=True).split()
+                    if ("zte,require-slot26-map" in properties) != (slot_mib == 26):
+                        raise ValueError("unexpected E2631 good-block map policy")
+                    if slot_mib in (26, 27):
                         delta = subprocess.check_output([
                             "fdtget", "-t", "x", str(dtb), node, "zte,expanded-hdr-delta"
                         ], text=True).strip()
@@ -92,9 +98,12 @@ def validate(path):
 
     with tarfile.open(path, "r:") as archive:
         prefix = "sysupgrade-zte_zxhn-e2631"
-        expanded = f"{prefix}-27m/CONTROL" in archive.getnames()
-        if expanded:
-            prefix += "-27m"
+        names = archive.getnames()
+        layouts = [(mib, prefix + suffix) for mib, suffix in ((21, ""), (26, "-26m"), (27, "-27m"))
+                   if f"{prefix}{suffix}/CONTROL" in names]
+        if len(layouts) != 1:
+            raise ValueError("expected exactly one E2631 slot layout")
+        slot_mib, prefix = layouts[0]
         control = archive.extractfile(f"{prefix}/CONTROL").read()
         if control != f"BOARD={prefix.removeprefix('sysupgrade-')}\n".encode():
             raise ValueError("unexpected E2631 sysupgrade board identifier")
@@ -102,12 +111,12 @@ def validate(path):
         rootfs = archive.getmember(f"{prefix}/root")
         if not kernel.isfile() or kernel.size > 4 * 1024**2 - 32:
             raise ValueError("slot kernel exceeds the E2631 kernel window")
-        rootfs_window = (23 if expanded else 17) * 1024**2
+        rootfs_window = (slot_mib - 4) * 1024**2 - (128 * 1024 if slot_mib == 26 else 0)
         if not rootfs.isfile() or rootfs.size > rootfs_window - 128 * 1024:
             raise ValueError("slot rootfs leaves insufficient internal overlay")
         if archive.extractfile(rootfs).read(4) != b"hsqs":
             raise ValueError("slot rootfs is not SquashFS")
-        validate_uimage(archive.extractfile(kernel).read(), 0x40008000, True, expanded)
+        validate_uimage(archive.extractfile(kernel).read(), 0x40008000, True, slot_mib)
 
 
 if __name__ == "__main__":

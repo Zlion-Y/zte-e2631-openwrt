@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+
+#include "zx279128s-zte-zxhn-e2631-slot.dts"
+
+&e2631_partitions {
+	zte,require-slot26-map;
+};

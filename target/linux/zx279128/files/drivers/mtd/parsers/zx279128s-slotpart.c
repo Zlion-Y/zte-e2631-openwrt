@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Parse a bootloader-managed pair of firmware slots described by device tree.
- * Rebase the rootfs and other slot header when slot 0 is active. The parser
- * reads only version headers and leaves all board flash offsets in DT.
+ * Rebase legacy rootfs partitions or expose the logical 26 MiB rootfs.
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/align.h>
+#include <linux/crc32.h>
 #include <linux/module.h>
+#include <linux/mtd/e2631-slot26.h>
 #include <linux/mtd/mtd.h>
 #include <linux/mtd/partitions.h>
 #include <linux/of.h>
@@ -29,8 +30,10 @@ static void zx_slotpart_cleanup(const struct mtd_partition *pparts, int nr)
 {
 	int i;
 
-	for (i = 0; i < nr; i++)
+	for (i = 0; i < nr; i++) {
 		kfree(pparts[i].name);
+		kfree(pparts[i].block_map);
+	}
 	kfree(pparts);
 }
 
@@ -112,6 +115,107 @@ static bool zx_slotpart_has_magic(struct mtd_info *master, u64 offset,
 	       !memcmp(magic, expected, sizeof(magic));
 }
 
+struct zx_slot26_flash {
+	struct mtd_info *master;
+	u32 base;
+};
+
+struct zx_slot26_candidate {
+	struct e2631_slot26_map map;
+	u32 root_blocks;
+};
+
+static int zx_slot26_bad(void *ctx, unsigned int ofs)
+{
+	struct zx_slot26_flash *flash = ctx;
+
+	return mtd_block_isbad(flash->master, flash->base + ofs);
+}
+
+static bool zx_slotpart_read(struct mtd_info *master, u64 ofs, size_t size, u8 *buf)
+{
+	size_t len = 0;
+	int ret = mtd_read(master, ofs, size, &len, buf);
+
+	return (!ret || mtd_is_bitflip(ret)) && len == size;
+}
+
+static bool zx_slot26_crc(const struct zx_slot26_flash *flash,
+			  const struct e2631_slot26_map *map, u32 start,
+			  u32 size, u32 expected, u8 *scratch)
+{
+	u32 crc = ~0U;
+
+	while (size) {
+		u32 len = min3(size, 4096U, E2631_SLOT_ERASESIZE -
+			      start % E2631_SLOT_ERASESIZE);
+
+		if (!zx_slotpart_read(flash->master, flash->base +
+				      e2631_slot26_phys(map, start), len, scratch))
+			return false;
+		crc = crc32_le(crc, scratch, len);
+		start += len;
+		size -= len;
+	}
+	return (crc ^ ~0U) == expected;
+}
+
+static bool zx_slot26_scan(struct mtd_info *master, struct zx_slotpart_in *in,
+			  unsigned int slot, struct zx_slot26_candidate *cand,
+			  u8 *scratch)
+{
+	struct zx_slot26_flash flash = { .master = master, .base = in->base[slot] };
+	const struct e2631_slot26_map *map = &cand->map;
+	u8 uimage[64], squash[ZX_SP_SQUASHFS_HEADER_SIZE], *hdr = in->hdr[slot];
+	u32 pos, hpos = 0, fs_size;
+
+	for (pos = E2631_SLOT26_BODY; pos <= E2631_SLOT26_HEADER_LIMIT;
+	     pos += E2631_SLOT_ERASESIZE) {
+		int bad = zx_slot26_bad(&flash, pos);
+
+		if (bad < 0)
+			return false;
+		if (bad || !zx_slotpart_read(master, flash.base + pos, ZX_SP_HDR_SIZE, scratch) ||
+		    !zx_sp_expanded_header_valid(scratch, flash.base, E2631_SLOT26_BODY,
+						E2631_SLOT_ROOTFS) ||
+		    zx_sp_rd32(scratch, 0x4c) != in->base[0] ||
+		    zx_sp_rd32(scratch, 0x5c) != in->base[1] ||
+		    (crc32_le(~0U, scratch, 0x1fc) ^ ~0U) != zx_sp_rd32(scratch, 0x1fc))
+			continue;
+		if (!hpos || zx_sp_rd32(scratch, ZX_SP_SERIAL_OFS) >
+			     zx_sp_rd32(hdr, ZX_SP_SERIAL_OFS)) {
+			memcpy(hdr, scratch, ZX_SP_HDR_SIZE);
+			hpos = pos;
+		}
+	}
+	if (!hpos)
+		return false;
+
+	fs_size = zx_sp_rd32(hdr, 0x40);
+	if (e2631_slot26_payload_map(&cand->map, zx_slot26_bad, &flash, fs_size, hpos))
+		return false;
+
+	if (!zx_slotpart_read(master, flash.base + e2631_slot26_phys(map, 32),
+			      sizeof(uimage), uimage) ||
+	    memcmp(uimage, "\x27\x05\x19\x56", 4) ||
+	    memcmp(uimage + 32, "E2631-slot26", sizeof("E2631-slot26")) ||
+	    !zx_slotpart_read(master, flash.base + e2631_slot26_phys(map, E2631_SLOT_ROOTFS),
+			      sizeof(squash), squash))
+		return false;
+
+	if (zx_sp_overlay_offset(squash, E2631_SLOT26_BODY - E2631_SLOT_ROOTFS,
+				 E2631_SLOT_ERASESIZE) != fs_size ||
+	    !zx_slot26_crc(&flash, map, 32, E2631_SLOT_ROOTFS - 32,
+			   zx_sp_rd32(hdr, 0x3c), scratch) ||
+	    !zx_slot26_crc(&flash, map, E2631_SLOT_ROOTFS, fs_size,
+			   zx_sp_rd32(hdr, 0x48), scratch))
+		return false;
+
+	cand->root_blocks = fs_size / E2631_SLOT_ERASESIZE;
+	in->actual_hdr_delta[slot] = hpos;
+	return true;
+}
+
 static int zx_slotpart_parse(struct mtd_info *master,
 			     const struct mtd_partition **pparts,
 			     struct mtd_part_parser_data *data)
@@ -121,8 +225,12 @@ static int zx_slotpart_parse(struct mtd_info *master,
 	/* the 2x512-byte header buffers blow the 1024-byte frame budget: heap */
 	struct zx_slotpart_in *in;
 	struct zx_slotpart_out dec;
+	struct zx_slot26_candidate *candidates = NULL;
+	const struct zx_slot26_candidate *mapped = NULL;
 	struct device_node *np, *flash;
-	u64 data_offset = 0;
+	u64 overlay_ofs = 0, overlay_size = 0;
+	u32 *block_map = NULL;
+	bool require_slot26;
 	int nr, i, ret;
 	u32 slot[2][2], expanded = 0;
 	u8 expanded_hdr[ZX_SP_HDR_SIZE];
@@ -148,6 +256,7 @@ static int zx_slotpart_parse(struct mtd_info *master,
 	}
 
 	of_property_read_u32(np, "zte,expanded-hdr-delta", &expanded);
+	require_slot26 = of_property_read_bool(np, "zte,require-slot26-map");
 	if (expanded && (expanded <= in->hdr_delta ||
 	    !master->erasesize || !IS_ALIGNED(expanded, master->erasesize))) {
 		ret = -EINVAL;
@@ -159,7 +268,11 @@ static int zx_slotpart_parse(struct mtd_info *master,
 
 		if (!base || (u64)base + size > master->size ||
 		    size < ZX_SP_HDR_SIZE || in->hdr_delta > size - ZX_SP_HDR_SIZE ||
-		    expanded > size - ZX_SP_HDR_SIZE) {
+		    expanded > size - ZX_SP_HDR_SIZE ||
+		    (require_slot26 &&
+		     (size != E2631_SLOT_SIZE || master->erasesize != E2631_SLOT_ERASESIZE ||
+		      !IS_ALIGNED(base, E2631_SLOT_ERASESIZE) ||
+		      in->fs_delta != E2631_SLOT_ROOTFS))) {
 			ret = -EINVAL;
 			goto out_node;
 		}
@@ -174,7 +287,24 @@ static int zx_slotpart_parse(struct mtd_info *master,
 		return nr ? nr : -EINVAL;
 	}
 
-	/* Read both slot headers through the normal mtd path. */
+	if (require_slot26) {
+		u8 *scratch;
+
+		ret = -ENOMEM;
+		candidates = kcalloc(2, sizeof(*candidates), GFP_KERNEL);
+		scratch = kmalloc(4096, GFP_KERNEL);
+		if (!candidates || !scratch) {
+			kfree(scratch);
+			goto out_parts;
+		}
+		for (i = 0; i < 2; i++)
+			in->have_hdr[i] = zx_slot26_scan(master, in, i, &candidates[i],
+							scratch);
+		kfree(scratch);
+		goto decide;
+	}
+
+	/* The legacy kernels still use their original physical layout. */
 	for (i = 0; i < 2; i++) {
 		size_t retlen;
 
@@ -203,7 +333,16 @@ static int zx_slotpart_parse(struct mtd_info *master,
 			pr_info("slot %d header at %08x unreadable (%d)\n",
 				i, in->base[i], ret);
 	}
+decide:
 	zx_slotpart_decide(in, &dec);
+	if (require_slot26) {
+		if (dec.active < 0) {
+			pr_err("no verified 26 MiB slot matches the NAND good-block map\n");
+			ret = -EINVAL;
+			goto out_parts;
+		}
+		mapped = &candidates[dec.active];
+	}
 	pr_info("%s\n", dec.note);
 
 	if (dec.changed) {
@@ -234,24 +373,57 @@ static int zx_slotpart_parse(struct mtd_info *master,
 		if (!of_property_read_bool(parts[i].np, "linux,rootfs"))
 			continue;
 		rootfs = &parts[i];
-		data_offset = zx_slotpart_overlay_offset(master, rootfs);
-		if (!data_offset)
-			pr_warn("no valid SquashFS overlay extent for %s\n", rootfs->label);
+		if (mapped) {
+			const u32 *blocks = mapped->map.phys + E2631_SLOT_ROOTFS / E2631_SLOT_ERASESIZE;
+			u64 base = in->base[dec.active];
+			u32 after_root = blocks[mapped->root_blocks - 1] + E2631_SLOT_ERASESIZE;
+			unsigned int j;
+
+			ret = -ENOMEM;
+			block_map = kmalloc_array(mapped->root_blocks, sizeof(*block_map),
+						  GFP_KERNEL);
+			if (!block_map)
+				goto out_parts;
+			for (j = 0; j < mapped->root_blocks; j++)
+				block_map[j] = blocks[j] - blocks[0];
+			rootfs->ofs = base + blocks[0];
+			rootfs->size = after_root - blocks[0];
+			overlay_ofs = base + after_root;
+			overlay_size = in->actual_hdr_delta[dec.active] - after_root;
+			pr_info("slot %d: rootfs at %#llx, header at %#llx (%u skipped blocks)\n",
+				dec.active, rootfs->ofs, base + in->actual_hdr_delta[dec.active],
+				(in->actual_hdr_delta[dec.active] - E2631_SLOT26_BODY) /
+				E2631_SLOT_ERASESIZE);
+		} else {
+			u64 data_offset = zx_slotpart_overlay_offset(master, rootfs);
+
+			if (data_offset) {
+				overlay_ofs = rootfs->ofs + data_offset;
+				overlay_size = rootfs->size - data_offset;
+			} else {
+				pr_warn("no valid SquashFS overlay extent for %s\n", rootfs->label);
+			}
+		}
 		break;
 	}
 
-	out = kcalloc(nr + !!data_offset, sizeof(*out), GFP_KERNEL);
+	if (require_slot26 && !rootfs) {
+		ret = -EINVAL;
+		goto out_parts;
+	}
+	ret = -ENOMEM;
+	out = kcalloc(nr + !!overlay_size, sizeof(*out), GFP_KERNEL);
 	if (!out)
 		goto out_parts;
 
-	if (data_offset) {
+	if (overlay_size) {
 		out[nr].name = kstrdup("rootfs_data", GFP_KERNEL);
 		if (!out[nr].name) {
 			kfree(out);
 			goto out_parts;
 		}
-		out[nr].offset = rootfs->ofs + data_offset;
-		out[nr].size = rootfs->size - data_offset;
+		out[nr].offset = overlay_ofs;
+		out[nr].size = overlay_size;
 		out[nr].mask_flags = rootfs->mask;
 	}
 
@@ -260,6 +432,12 @@ static int zx_slotpart_parse(struct mtd_info *master,
 		out[i].offset = parts[i].ofs;
 		out[i].size = parts[i].size;
 		out[i].mask_flags = parts[i].mask;
+		if (mapped && &parts[i] == rootfs) {
+			out[i].mask_flags |= MTD_WRITEABLE;
+			out[i].add_flags |= MTD_PARTITION_BLOCK_MAP;
+			out[i].block_map = block_map;
+			out[i].block_map_len = mapped->root_blocks;
+		}
 		/* Without this the mtd device has no OF node, the
 		 * nvmem-layout under "tag" never registers, and the
 		 * gmac driver's of_get_mac_address() defers for ever. */
@@ -267,16 +445,19 @@ static int zx_slotpart_parse(struct mtd_info *master,
 	}
 	kfree(parts);
 	kfree(in);
+	kfree(candidates);
 	*pparts = out;
 
-	return nr + !!data_offset;
+	return nr + !!overlay_size;
 
 out_parts:
 	while (nr--)
 		kfree(parts[nr].label);
 	kfree(parts);
 	kfree(in);
-	return -ENOMEM;
+	kfree(candidates);
+	kfree(block_map);
+	return ret;
 
 out_node:
 	of_node_put(np);

@@ -6,6 +6,9 @@ PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Zlion-Y
 
+SLOT26_HEADER:=$(TOPDIR)/target/linux/zx279128/files/include/linux/mtd/e2631-slot26.h
+PKG_FILE_DEPENDS:=$(SLOT26_HEADER)
+
 include $(INCLUDE_DIR)/package.mk
 
 define Package/e2631-fwslot
@@ -23,6 +26,7 @@ endef
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	$(CP) ./src/* $(PKG_BUILD_DIR)/
+	$(CP) $(SLOT26_HEADER) $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile

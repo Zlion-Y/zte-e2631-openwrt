@@ -47,6 +47,17 @@ CONFIG_TARGET_zx279128_generic=y
 CONFIG_TARGET_zx279128_generic_DEVICE_zte_zxhn-e2631=y
 ~~~
 
+如需交付独立组件，向导出脚本传入同一次构建的 26 MiB 原生
+升级包和 RAM 镜像。脚本校验两者，输出持久化内核、SquashFS、
+RAM 镜像、槽位预算、构建版本和 SHA-256 清单。
+
+~~~sh
+python3 scripts/package-e2631-slot26-components.py \
+  --sysupgrade /path/to/e2631-squashfs-sysupgrade.tar \
+  --initramfs /path/to/e2631-initramfs.uImage \
+  --output /path/to/e2631-slot26-components
+~~~
+
 ## 界面
 
 默认采用 ZWRT 的 Design 与 Bootstrap 主题、LuCI 标准管理菜单和
@@ -70,8 +81,15 @@ m 为独立 APK，n 为取消选择。本地向 scripts/configure-firmware.py
 
 首装镜像与 ZWRT 的 sysupgrade.tar 是不同交付物。原厂首装须有
 厂商支持的安装入口和匹配当前设备的签发镜像，目前首装产物仍待
-确认。已经安装 ZWRT 的设备使用 sysupgrade -n 更新，更新前导出
-配置。
+确认。原厂升级入口在擦除前必须执行 26 MiB 坏块预检。
+`e2631-fwslot slot26-check-target` 可在原厂系统上以只读方式
+确认运行槽与目标槽，并用原厂内核的坏块视图检查目标槽容量。
+原厂网页自身不会调用这条命令。
+
+已经安装 ZWRT 的设备在更新前导出配置。尚未支持 `--26m`
+的 27 MiB 版本先用 `sysupgrade-27m.tar` 更新槽位工具，
+重启后再使用 `sysupgrade.tar` 和 `sysupgrade -n` 迁移到 26 MiB。
+运行槽仍带原厂显示版本时，先按下文用同构建镜像恢复槽身份。
 
 ## 验收
 
@@ -83,14 +101,24 @@ scripts/check-e2631-ram-image.py 检查 uImage、DTB、闪存分区权限
 DMA，然后从 0x40008000 启动 Linux，保留完整的 256 MiB DDR
 地址范围。sysupgrade.tar 用于已安装的 E2631 ZWRT。
 
-当前持久化配方使用 OP 既有 28 MiB 双槽几何。内核区 4 MiB，
-rootfs 区按有效版本头使用 17 MiB 或 23 MiB，47 MiB userdata 独立。
-27 MiB 布局由槽头边界和已写入的内核、SquashFS 共同核对。版本
-显示名称可由安装渠道设置。若已运行的 27 MiB ZWRT 槽带原厂
-显示版本，先备份配置，再用同构建的原生 sysupgrade.tar 重装一次。
-同版恢复需逐字节匹配已安装的 uImage 和 SquashFS。常规升级和
-同版恢复均保护对侧完整原厂槽。
-内置 JFFS2 始终是系统的持久化可写层。系统完成启动后，健康的
+物理槽各 28 MiB。默认 26 MiB 布局包含 207 个正文好块，
+以及正文后的一个 128 KiB 版本头块。正文为 25.875 MiB，
+起始 4 MiB 存放启动标记和内核，其后存放 SquashFS 与内置
+JFFS2。完整保留 2 MiB，最多跳过 16 个 128 KiB 坏块。
+版本头块的槽内物理起始地址从 `+0x019e0000` 到 `+0x01be0000`。
+升级前检查容量，正文回读校验通过后才提交版本头。
+
+26 MiB 内核校验版本头、内核和 SquashFS，并通过只读块设备
+按好块顺序挂载 SquashFS。无法重现槽位映射时停止选择根分区。
+JFFS2 仍直接访问实际 SquashFS 尾部与版本头之间的物理窗口。
+该映射适用于刷写时已有的坏块；载荷区后来新增坏块时需要重新
+刷写。旧 21/27 MiB 内核使用原有物理布局。
+
+若运行槽带原厂显示版本，先备份配置，再用同构建、同布局的原生
+升级包重装一次。同版恢复需逐字节匹配已安装的 uImage 和 SquashFS。
+常规升级和同版恢复均保护对侧完整原厂槽。
+内置 JFFS2 始终是系统的持久化可写层。47 MiB userdata 独立。
+系统完成启动后，健康的
 47 MiB userdata UBIFS 可挂载到 /mnt/userdata。空白分区可自动
 初始化，已存在的卷经过识别、长度与 UBIFS 检查才尝试挂载。
 初始化或挂载失败时，系统仍使用内置 JFFS2。已有 OP 卷的数据

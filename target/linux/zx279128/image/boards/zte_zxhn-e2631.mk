@@ -19,9 +19,22 @@ define Build/e2631-expanded-slot-tar
 		--board zte_zxhn-e2631-27m --kernel $(IMAGE_KERNEL) --rootfs $(IMAGE_ROOTFS) $@
 endef
 
+define Build/e2631-slot26-kernel
+	cat $(KDIR)/$(KERNEL_NAME) $(KDIR)/image-zx279128s-zte-zxhn-e2631-slot26.dtb > $@
+endef
+
+define Build/e2631-slot26-tar
+	test "$$(stat -c%s $(IMAGE_ROOTFS))" -le $$((22 * 1024 * 1024 - 2 * 128 * 1024))
+	mv $@ $@.kernel
+	sh $(TOPDIR)/scripts/sysupgrade-tar.sh \
+		--board zte_zxhn-e2631-26m --kernel $@.kernel --rootfs $(IMAGE_ROOTFS) $@ && \
+		rm -f $@.kernel
+endef
+
 define Device/zte_zxhn-e2631
   DEVICE_MODEL := ZXHN E2631
-  DEVICE_DTS := zx279128s-zte-zxhn-e2631-slot zx279128s-zte-zxhn-e2631
+  DEVICE_DTS := zx279128s-zte-zxhn-e2631-slot zx279128s-zte-zxhn-e2631 \
+	zx279128s-zte-zxhn-e2631-slot26
   KERNEL_INITRAMFS := kernel-bin | append-e2631-ram-dtb | e2631-ram-uimage
   SUPPORTED_DEVICES := zte,zxhn-e2631
   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware wireless-regdb \
@@ -29,7 +42,9 @@ define Device/zte_zxhn-e2631
 	luci-light luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
 	luci-theme-design luci-app-e2631-stock luci-i18n-e2631-stock-zh-cn libustream-mbedtls \
 	zmeshd luci-app-zmesh zmesh-agent
-  IMAGES := sysupgrade.tar
-  IMAGE/sysupgrade.tar := e2631-expanded-slot-tar | append-metadata
+  IMAGES := sysupgrade.tar sysupgrade-27m.tar
+  IMAGE/sysupgrade.tar := e2631-slot26-kernel | uImage none -n E2631-slot26 | \
+	check-size 4194272 | e2631-slot26-tar | append-metadata
+  IMAGE/sysupgrade-27m.tar := e2631-expanded-slot-tar | append-metadata
 endef
 TARGET_DEVICES += zte_zxhn-e2631

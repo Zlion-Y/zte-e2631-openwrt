@@ -1,0 +1,129 @@
+Allow a parser to expose a read-only logical mtdblock view.
+
+Keep MTD character I/O, bad-block accounting and partition offsets
+physical. Copy the parser's validated map at registration.
+
+--- a/include/linux/mtd/partitions.h
++++ b/include/linux/mtd/partitions.h
+@@ -43,6 +43,9 @@
+  * erasesize aligned (e.g. use MTDPART_OFS_NEXTBLK).
+  */
+ 
++/* Internal parser flag. The map applies to the read-only block device. */
++#define MTD_PARTITION_BLOCK_MAP	(1U << 31)
++
+ struct mtd_partition {
+ 	const char *name;		/* identifier string */
+ 	const char *const *types;	/* names of parsers to use if any */
+@@ -51,6 +54,8 @@
+ 	uint32_t mask_flags;		/* master MTD flags to mask out for this partition */
+ 	uint32_t add_flags;		/* flags to add to the partition */
+ 	struct device_node *of_node;
++	const u32 *block_map;		/* physical offsets relative to the partition */
++	u32 block_map_len;		/* number of logical eraseblocks */
+ };
+ 
+ #define MTDPART_OFS_RETAIN	(-3)
+--- a/include/linux/mtd/mtd.h
++++ b/include/linux/mtd/mtd.h
+@@ -215,6 +215,8 @@
+ 	u64 offset;
+ 	u64 size;
+ 	u32 flags;
++	u32 *block_map;
++	u32 block_map_len;
+ };
+ 
+ /**
+--- a/drivers/mtd/mtdpart.c
++++ b/drivers/mtd/mtdpart.c
+@@ -29,6 +29,7 @@
+ 
+ static inline void free_partition(struct mtd_info *mtd)
+ {
++	kfree(mtd->part.block_map);
+ 	kfree(mtd->name);
+ 	kfree(mtd);
+ }
+@@ -67,7 +68,7 @@
+ 	/* set up the MTD object for this partition */
+ 	child->type = parent->type;
+ 	child->part.flags = parent->flags & ~part->mask_flags;
+-	child->part.flags |= part->add_flags;
++	child->part.flags |= part->add_flags & ~MTD_PARTITION_BLOCK_MAP;
+ 	child->flags = child->part.flags;
+ 	child->part.size = part->size;
+ 	child->writesize = parent->writesize;
+@@ -220,8 +221,40 @@
+ 		}
+ 	}
+ 
++	if (part->add_flags & MTD_PARTITION_BLOCK_MAP) {
++		u32 prev = 0, i;
++
++		if ((child->flags & MTD_WRITEABLE) || !child->erasesize ||
++		    child->erasesize % 512 || !part->block_map ||
++		    !part->block_map_len ||
++		    (u64)part->block_map_len * child->erasesize > child->size)
++			goto invalid_block_map;
++
++		for (i = 0; i < part->block_map_len; i++) {
++			u32 pos = part->block_map[i];
++
++			if ((i && pos <= prev) || pos % child->erasesize ||
++			    pos > child->size - child->erasesize)
++				goto invalid_block_map;
++			prev = pos;
++		}
++
++		child->part.block_map = kmemdup(part->block_map,
++				array_size(part->block_map_len, sizeof(*part->block_map)),
++				GFP_KERNEL);
++		if (!child->part.block_map) {
++			free_partition(child);
++			return ERR_PTR(-ENOMEM);
++		}
++		child->part.block_map_len = part->block_map_len;
++	}
++
+ out_register:
+ 	return child;
++
++invalid_block_map:
++	free_partition(child);
++	return ERR_PTR(-EINVAL);
+ }
+ 
+ static ssize_t offset_show(struct device *dev,
+--- a/drivers/mtd/mtdblock.c
++++ b/drivers/mtd/mtdblock.c
+@@ -231,7 +231,19 @@
+ 			      unsigned long block, char *buf)
+ {
+ 	struct mtdblk_dev *mtdblk = container_of(dev, struct mtdblk_dev, mbd);
+-	return do_cached_read(mtdblk, block<<9, 512, buf);
++	const struct mtd_info *mtd = dev->mtd;
++	unsigned long pos = block << 9;
++
++	if (mtd->part.block_map) {
++		unsigned long leb = pos / mtd->erasesize;
++
++		if (leb >= mtd->part.block_map_len)
++			return -EIO;
++
++		pos = mtd->part.block_map[leb] + pos % mtd->erasesize;
++	}
++
++	return do_cached_read(mtdblk, pos, 512, buf);
+ }
+ 
+ static int mtdblock_writesect(struct mtd_blktrans_dev *dev,
+@@ -325,6 +337,8 @@
+ 	dev->mbd.devnum = mtd->index;
+ 
+ 	dev->mbd.size = mtd->size >> 9;
++	if (mtd->part.block_map)
++		dev->mbd.size = (u64)mtd->part.block_map_len * mtd->erasesize >> 9;
+ 	dev->mbd.tr = tr;
+ 
+ 	if (!(mtd->flags & MTD_WRITEABLE))
