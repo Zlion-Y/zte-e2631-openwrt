@@ -3,6 +3,9 @@ description: Create a bug report to help us improve
 labels:
   - bug
 body:
+  - type: markdown
+    attributes:
+      value: '提交 Issue 时请尽可能附上详细的相关日志，方便排查问题。'
   - type: textarea
     id: description
     attributes:
