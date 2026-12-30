@@ -11,6 +11,9 @@
 #define E2631_SLOT26_HEADER_LIMIT	(E2631_SLOT_SIZE - E2631_SLOT_ERASESIZE)
 #define E2631_SLOT26_BODY_BLOCKS	(E2631_SLOT26_BODY / E2631_SLOT_ERASESIZE)
 #define E2631_SLOT26_BAD_BLOCKS		((E2631_SLOT_SIZE - E2631_SLOT26_SIZE) / E2631_SLOT_ERASESIZE)
+#define E2631_SLOT_OVERLAY_MIN		0x00400000U
+#define E2631_SLOT_VAR_KERNEL_NAME	"E2631-slot-v1"
+#define E2631_SLOT_VAR_BOARD		"zte_zxhn-e2631-v1"
 
 struct e2631_slot26_map {
 	unsigned int phys[E2631_SLOT26_BODY_BLOCKS + 1];
@@ -42,11 +45,22 @@ static inline int e2631_slot26_collect(struct e2631_slot26_map *map,
 }
 
 static inline int e2631_slot26_build_map(struct e2631_slot26_map *map,
-					int (*is_bad)(void *, unsigned int), void *ctx)
+					int (*is_bad)(void *, unsigned int), void *ctx,
+					unsigned int body)
 {
-	/* Installation reserves the final logical block for the version header. */
-	return e2631_slot26_collect(map, is_bad, ctx, E2631_SLOT26_BODY_BLOCKS + 1,
+	if (body <= E2631_SLOT_ROOTFS + E2631_SLOT_OVERLAY_MIN ||
+	    body > E2631_SLOT26_BODY || body % E2631_SLOT_ERASESIZE)
+		return 1;
+	return e2631_slot26_collect(map, is_bad, ctx, body / E2631_SLOT_ERASESIZE + 1,
 				    E2631_SLOT26_HEADER_LIMIT);
+}
+
+static inline int e2631_slot_layout_valid(unsigned int body, unsigned int root_size)
+{
+	return body <= E2631_SLOT26_BODY && !(body % E2631_SLOT_ERASESIZE) &&
+	       body > E2631_SLOT_ROOTFS + E2631_SLOT_OVERLAY_MIN &&
+	       root_size && !(root_size % E2631_SLOT_ERASESIZE) &&
+	       root_size <= body - E2631_SLOT_ROOTFS - E2631_SLOT_OVERLAY_MIN;
 }
 
 /*
@@ -55,12 +69,12 @@ static inline int e2631_slot26_build_map(struct e2631_slot26_map *map,
  */
 static inline int e2631_slot26_payload_map(struct e2631_slot26_map *map,
 					  int (*is_bad)(void *, unsigned int), void *ctx,
-					  unsigned int root_size, unsigned int header)
+					  unsigned int body, unsigned int root_size,
+					  unsigned int header)
 {
-	if (header < E2631_SLOT26_BODY || header > E2631_SLOT26_HEADER_LIMIT ||
-	    header % E2631_SLOT_ERASESIZE || !root_size ||
-	    root_size % E2631_SLOT_ERASESIZE ||
-	    root_size > E2631_SLOT26_BODY - E2631_SLOT_ROOTFS - E2631_SLOT_ERASESIZE)
+	if (!e2631_slot_layout_valid(body, root_size) ||
+	    header < body || header > E2631_SLOT26_HEADER_LIMIT ||
+	    header % E2631_SLOT_ERASESIZE)
 		return 1;
 
 	return e2631_slot26_collect(map, is_bad, ctx,

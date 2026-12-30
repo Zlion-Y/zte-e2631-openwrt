@@ -29,6 +29,8 @@ static ssize_t fake_write(int fd, const void *data, size_t length);
 #define BLOCK E2631_SLOT_ERASESIZE
 #define BLOCKS (E2631_SLOT_SIZE / BLOCK)
 #define ROOT_SIZE (3 * BLOCK)
+#define OLD_HEADER 0x01500000U
+#define SMALL_BODY (E2631_SLOT_ROOTFS + ROOT_SIZE + E2631_SLOT_OVERLAY_MIN)
 #define FAKE_FD 17
 
 enum fault { NONE, BAD_QUERY, ERASE_ERROR, MAP_CHANGE, BODY_SHORT, HEADER_SHORT, POWER_CUT };
@@ -118,7 +120,7 @@ static ssize_t fake_write(int fd, const void *data, size_t length)
 	assert(fd == FAKE_FD && length == BLOCK && cursor >= 0 &&
 	       cursor + length <= E2631_SLOT_SIZE && !(cursor % BLOCK));
 	assert(!nand->bad[cursor / BLOCK]);
-	assert(!header_at(openwrt_header_offset));
+	assert(!header_at(OLD_HEADER));
 	if (header) {
 		nand->header_writes++;
 		if (fault == HEADER_SHORT)
@@ -154,9 +156,8 @@ static void make_header(uint8_t *hdr, const uint8_t *body, unsigned int size)
 }
 
 static void run_case(const char *label, const unsigned int *bad, size_t bad_count,
-		     enum fault inject, bool mapped, int status, unsigned int header_ofs)
+		     enum fault inject, unsigned int size, int status, unsigned int header_ofs)
 {
-	const unsigned int size = mapped ? E2631_SLOT26_BODY : header_ofs;
 	struct mtd m = { .fd = FAKE_FD, .span = E2631_SLOT_SIZE,
 			 .info.erasesize = BLOCK, .info.size = E2631_SLOT_SIZE };
 	struct package p = { .body_len = size };
@@ -172,51 +173,54 @@ static void run_case(const char *label, const unsigned int *bad, size_t bad_coun
 	memset(nand->bytes, 0xff, sizeof(nand->bytes));
 	memset(p.data, 0xff, size);
 	memset(p.data, 0x51, E2631_SLOT_ROOTFS);
+	memcpy(p.data + KERNEL_MAGIC_SIZE + 32, E2631_SLOT_VAR_KERNEL_NAME,
+	       sizeof(E2631_SLOT_VAR_KERNEL_NAME));
 	for (unsigned int i = 0; i < ROOT_SIZE / BLOCK; i++)
 		memset(p.data + E2631_SLOT_ROOTFS + i * BLOCK, 0x60 + i, BLOCK);
 	for (size_t i = 0; i < bad_count; i++)
 		nand->bad[bad[i] / BLOCK] = true;
 	make_header(hdr, p.body, size);
-	make_header(nand->bytes + openwrt_header_offset, p.body, openwrt_header_offset);
+	make_header(nand->bytes + OLD_HEADER, p.body, size);
 	fault = inject;
 
 	fflush(stdout);
 	child = fork();
 	assert(child >= 0);
 	if (child == 0) {
-		if (mapped)
-			slot26_require_map(&m, &map);
-		write_slot_image(&m, &p, hdr, mapped ? &map : NULL);
+		slot26_require_map(&m, &map, size);
+		write_slot_image(&m, &p, hdr, &map);
 		_exit(0);
 	}
 	assert(waitpid(child, &result, 0) == child && WIFEXITED(result));
 	assert(WEXITSTATUS(result) == status);
 
 	if (!status) {
-		assert(header_ofs == openwrt_header_offset || !header_at(openwrt_header_offset));
+		assert(!header_at(OLD_HEADER));
 		assert(header_at(header_ofs));
 		assert(nand->header_writes == 1);
 		assert(slot_scan(&m, NULL) == (long)header_ofs);
-		assert(!slot_verify_at(&m, nand->bytes + header_ofs, header_ofs));
-		if (mapped)
-			assert(slot26_plan(&m, &map) == 0);
-		slot_read(&m, mapped ? &map : NULL, E2631_SLOT_ROOTFS, root, ROOT_SIZE);
+		assert(slot_layout(&m) == SLOT_LAYOUT_VAR);
+		assert(!slot_verify_at(&m, nand->bytes + header_ofs, header_ofs, SLOT_LAYOUT_VAR));
+		assert(slot26_plan(&m, &map, size) == 0);
+		for (unsigned int pos = 0; pos < ROOT_SIZE; pos += BLOCK)
+			mtd_read(&m, e2631_slot26_phys(&map, E2631_SLOT_ROOTFS + pos),
+				 root + pos, BLOCK);
 		assert(!memcmp(root, p.body + E2631_SLOT_ROOTFS, ROOT_SIZE));
-		if (mapped && !bad_count) {
+		if (!bad_count) {
 			nand->bad[(E2631_SLOT_ROOTFS + ROOT_SIZE) / BLOCK] = true;
-			assert(!slot_verify_at(&m, nand->bytes + header_ofs, header_ofs));
+			assert(!slot_verify_at(&m, nand->bytes + header_ofs, header_ofs, SLOT_LAYOUT_VAR));
 			nand->bad[E2631_SLOT_ROOTFS / BLOCK] = true;
-			assert(slot_verify_at(&m, nand->bytes + header_ofs, header_ofs));
+			assert(slot_verify_at(&m, nand->bytes + header_ofs, header_ofs, SLOT_LAYOUT_VAR));
 			puts("PASS: later overlay bad block leaves the payload readable");
 			puts("PASS: later payload bad block is detected by CRC");
 		}
 	} else {
 		assert(!header_at(header_ofs));
 		if (inject == BAD_QUERY || inject == NONE) {
-			assert(header_at(openwrt_header_offset));
+			assert(header_at(OLD_HEADER));
 			assert(!nand->erases && !nand->body_writes && !nand->header_writes);
 		} else {
-			assert(!header_at(openwrt_header_offset));
+			assert(!header_at(OLD_HEADER));
 			assert(nand->header_writes == (inject == HEADER_SHORT));
 		}
 	}
@@ -243,22 +247,33 @@ int main(void)
 	for (unsigned int i = 0; i <= E2631_SLOT26_BAD_BLOCKS; i++)
 		tail_bad[i] = E2631_SLOT26_BODY + i * BLOCK;
 
-	run_case("clean 26 MiB slot", NULL, 0, NONE, true, 0, E2631_SLOT26_BODY);
-	run_case("bad block inside SquashFS", middle, 1, NONE, true, 0, E2631_SLOT26_BODY + BLOCK);
-	run_case("eight distributed bad blocks", eight, 8, NONE, true, 0, E2631_SLOT26_BODY + 8 * BLOCK);
+	run_case("clean 26 MiB slot", NULL, 0, NONE, E2631_SLOT26_BODY, 0, E2631_SLOT26_BODY);
+	run_case("bad block inside SquashFS", middle, 1, NONE, E2631_SLOT26_BODY, 0, E2631_SLOT26_BODY + BLOCK);
+	run_case("eight distributed bad blocks", eight, 8, NONE, E2631_SLOT26_BODY, 0, E2631_SLOT26_BODY + 8 * BLOCK);
 	run_case("sixteen bad blocks keep the header within the physical slot", tail_bad,
-		 E2631_SLOT26_BAD_BLOCKS, NONE, true, 0, E2631_SLOT26_HEADER_LIMIT);
+		 E2631_SLOT26_BAD_BLOCKS, NONE, E2631_SLOT26_BODY, 0, E2631_SLOT26_HEADER_LIMIT);
 	run_case("seventeen bad blocks leave the old slot intact", tail_bad,
-		 E2631_SLOT26_BAD_BLOCKS + 1, NONE, true, 1, E2631_SLOT26_HEADER_LIMIT);
-	run_case("bad-block status error before erase", NULL, 0, BAD_QUERY, true, 1, E2631_SLOT26_BODY);
-	run_case("erase error leaves the replacement unselected", NULL, 0, ERASE_ERROR, true, 1, E2631_SLOT26_BODY);
-	run_case("map change during erase leaves the replacement unselected", NULL, 0, MAP_CHANGE, true, 1, E2631_SLOT26_BODY);
-	run_case("short body write leaves the replacement unselected", NULL, 0, BODY_SHORT, true, 1, E2631_SLOT26_BODY);
-	run_case("power loss during body write leaves the replacement unselected", NULL, 0, POWER_CUT, true, 99, E2631_SLOT26_BODY);
-	run_case("partial version header is erased", NULL, 0, HEADER_SHORT, true, 1, E2631_SLOT26_BODY);
-	run_case("legacy 21 MiB fixed offsets", NULL, 0, NONE, false, 0, openwrt_header_offset);
-	run_case("legacy 27 MiB fixed offsets", NULL, 0, NONE, false, 0, expanded_header_offset);
-	run_case("legacy 27 MiB refuses a bad required block", middle, 1, NONE, false, 1, expanded_header_offset);
+		 E2631_SLOT26_BAD_BLOCKS + 1, NONE, E2631_SLOT26_BODY, 1, E2631_SLOT26_HEADER_LIMIT);
+	run_case("bad-block status error before erase", NULL, 0, BAD_QUERY, E2631_SLOT26_BODY, 1, E2631_SLOT26_BODY);
+	run_case("erase error leaves the replacement unselected", NULL, 0, ERASE_ERROR, E2631_SLOT26_BODY, 1, E2631_SLOT26_BODY);
+	run_case("map change during erase leaves the replacement unselected", NULL, 0, MAP_CHANGE, E2631_SLOT26_BODY, 1, E2631_SLOT26_BODY);
+	run_case("short body write leaves the replacement unselected", NULL, 0, BODY_SHORT, E2631_SLOT26_BODY, 1, E2631_SLOT26_BODY);
+	run_case("power loss during body write leaves the replacement unselected", NULL, 0, POWER_CUT, E2631_SLOT26_BODY, 99, E2631_SLOT26_BODY);
+	run_case("partial version header is erased", NULL, 0, HEADER_SHORT, E2631_SLOT26_BODY, 1, E2631_SLOT26_BODY);
+	run_case("compact image needs only its actual good blocks", tail_bad,
+		 E2631_SLOT26_BAD_BLOCKS + 1, NONE, SMALL_BODY, 0, SMALL_BODY);
+	unsigned int exact[BLOCKS - SMALL_BODY / BLOCK];
+
+	for (unsigned int i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
+		exact[i] = SMALL_BODY + i * BLOCK;
+		/* Keep the old selector readable until preflight has succeeded. */
+		if (exact[i] == OLD_HEADER)
+			exact[i] = SMALL_BODY - BLOCK;
+	}
+	run_case("compact image fits with exactly enough good blocks", exact,
+		 sizeof(exact) / sizeof(exact[0]) - 1, NONE, SMALL_BODY, 0, E2631_SLOT26_HEADER_LIMIT);
+	run_case("compact image one good block short leaves the slot intact", exact,
+		 sizeof(exact) / sizeof(exact[0]), NONE, SMALL_BODY, 1, E2631_SLOT26_HEADER_LIMIT);
 	munmap(nand, sizeof(*nand));
 	return 0;
 }

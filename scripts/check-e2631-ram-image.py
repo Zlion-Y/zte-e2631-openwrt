@@ -3,6 +3,7 @@
 """Check E2631 RAM and native upgrade images, including flash permissions."""
 
 import argparse
+import runpy
 import struct
 import subprocess
 import tempfile
@@ -11,7 +12,7 @@ import zlib
 from pathlib import Path
 
 
-def validate_uimage(image, address, writable, slot_mib=None):
+def validate_uimage(image, address, writable, slot_mib=None, variable=False):
     if len(image) < 64:
         raise ValueError("truncated uImage header")
     header = image[:64]
@@ -25,7 +26,9 @@ def validate_uimage(image, address, writable, slot_mib=None):
         raise ValueError("uImage payload CRC mismatch")
     if (load, entry) != (address, address) or header[28:32] != bytes((5, 2, 2, 0)):
         raise ValueError("unexpected uImage load address or image type")
-    if (header[32:64].split(b"\0", 1)[0] == b"E2631-slot26") != (slot_mib == 26):
+    name = header[32:64].split(b"\0", 1)[0]
+    if (name == b"E2631-slot26") != (slot_mib == 26 and not variable) or \
+            (name == b"E2631-slot-v1") != variable:
         raise ValueError("uImage name does not match the E2631 slot layout")
     zimage_offset = 0 if writable else 64
     if not writable and payload[:24] != bytes.fromhex(
@@ -62,7 +65,8 @@ def validate_uimage(image, address, writable, slot_mib=None):
                         continue
                     properties = subprocess.check_output(["fdtget", "-p", str(dtb), node],
                                                          text=True).split()
-                    if ("zte,require-slot26-map" in properties) != (slot_mib == 26):
+                    if ("zte,require-slot26-map" in properties) != (slot_mib == 26 and not variable) or \
+                            ("zte,require-variable-slot-map" in properties) != variable:
                         raise ValueError("unexpected E2631 good-block map policy")
                     if slot_mib in (26, 27):
                         delta = subprocess.check_output([
@@ -99,6 +103,19 @@ def validate(path):
     with tarfile.open(path, "r:") as archive:
         prefix = "sysupgrade-zte_zxhn-e2631"
         names = archive.getnames()
+        variable_prefix = f"{prefix}-v1"
+        if f"{variable_prefix}/CONTROL" in names:
+            members = {f"{variable_prefix}/{name}" for name in ("CONTROL", "kernel", "root")}
+            if len(names) != len(members) or set(names) != members or \
+                    any(not archive.getmember(name).isfile() for name in names):
+                raise ValueError("expected exactly three regular E2631 variable-slot members")
+            helpers = runpy.run_path(str(Path(__file__).with_name("e2631-variable-image.py")))
+            control = archive.extractfile(f"{variable_prefix}/CONTROL").read()
+            kernel = archive.extractfile(f"{variable_prefix}/kernel").read()
+            root = archive.extractfile(f"{variable_prefix}/root").read()
+            helpers["image_budget"](kernel, root, helpers["archive_overlay"](control))
+            validate_uimage(kernel, 0x40008000, True, 26, variable=True)
+            return
         layouts = [(mib, prefix + suffix) for mib, suffix in ((21, ""), (26, "-26m"), (27, "-27m"))
                    if f"{prefix}{suffix}/CONTROL" in names]
         if len(layouts) != 1:

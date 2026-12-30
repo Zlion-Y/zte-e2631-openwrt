@@ -78,9 +78,6 @@
 /* The two firmware slots, by absolute offset in the whole flash. */
 static const uint32_t slot_start[2] = { 0x00700000, 0x02300000 };
 static const uint32_t slot_span = E2631_SLOT_SIZE;
-static const uint32_t openwrt_header_offset = 0x01500000;
-static const uint32_t expanded_header_offset = 0x01b00000;
-static const uint32_t openwrt_rootfs_offset = E2631_SLOT_ROOTFS;
 
 /* Partition labels this tool expects in the board device tree. Looking up by
  * name rather than by /sys/.../offset keeps working on kernels that do not
@@ -297,11 +294,11 @@ static int slot26_bad(void *ctx, unsigned int ofs)
 	return ret < 0 ? -errno : ret;
 }
 
-static int slot26_plan(struct mtd *m, struct e2631_slot26_map *map)
+static int slot26_plan(struct mtd *m, struct e2631_slot26_map *map, uint32_t body)
 {
 	if (m->span != E2631_SLOT_SIZE || m->info.erasesize != E2631_SLOT_ERASESIZE)
 		return -EINVAL;
-	return e2631_slot26_build_map(map, slot26_bad, m);
+	return e2631_slot26_build_map(map, slot26_bad, m, body);
 }
 
 static int slot26_payload_plan(struct mtd *m, const uint8_t *hdr, long hpos,
@@ -315,18 +312,19 @@ static int slot26_payload_plan(struct mtd *m, const uint8_t *hdr, long hpos,
 	    rd32(hdr, H_KERNEL_SIZE) != E2631_SLOT_ROOTFS - KERNEL_MAGIC_SIZE ||
 	    rd32(hdr, H_FS_FILEOFS) != prefix + E2631_SLOT_ROOTFS)
 		return -EINVAL;
-	return e2631_slot26_payload_map(map, slot26_bad, m, rd32(hdr, H_FS_SIZE), hpos);
+	return e2631_slot26_payload_map(map, slot26_bad, m, rd32(hdr, H_FW_SIZE),
+					rd32(hdr, H_FS_SIZE), hpos);
 }
 
-static void slot26_require_map(struct mtd *m, struct e2631_slot26_map *map)
+static void slot26_require_map(struct mtd *m, struct e2631_slot26_map *map, uint32_t body)
 {
-	int ret = slot26_plan(m, map);
+	int ret = slot26_plan(m, map, body);
 
 	if (ret > 0) {
-		fprintf(stderr, "E2631 26 MiB layout allows at most %u skipped eraseblocks\n",
-			E2631_SLOT26_BAD_BLOCKS);
+		fprintf(stderr, "E2631 image requires %u good eraseblocks including the version header\n",
+			body / E2631_SLOT_ERASESIZE + 1);
 		errno = ENOSPC;
-		die("26 MiB slot exceeds the bad-block budget");
+		die("insufficient good blocks in firmware slot");
 	}
 	if (ret < 0) {
 		errno = -ret;
@@ -412,25 +410,6 @@ static void mtd_read(struct mtd *m, uint64_t ofs, void *buf, size_t len)
 	if (lseek(m->fd, slot_ofs(m, ofs), SEEK_SET) < 0 ||
 	    read(m->fd, buf, len) != (ssize_t)len)
 		die("mtd read");
-}
-
-static void slot_read(struct mtd *m, const struct e2631_slot26_map *map,
-		      uint64_t ofs, uint8_t *buf, size_t len)
-{
-	if (!map) {
-		mtd_read(m, ofs, buf, len);
-		return;
-	}
-	while (len) {
-		size_t count = E2631_SLOT_ERASESIZE - ofs % E2631_SLOT_ERASESIZE;
-
-		if (count > len)
-			count = len;
-		mtd_read(m, e2631_slot26_phys(map, ofs), buf, count);
-		ofs += count;
-		buf += count;
-		len -= count;
-	}
 }
 
 /* A device that contains the whole slot but is not the slot itself: under the
@@ -531,7 +510,19 @@ static long slot_scan_from(struct mtd *m, uint32_t *serial, uint64_t ofs)
 
 static long slot_scan(struct mtd *m, uint32_t *serial)
 {
-	return slot_scan_from(m, serial, 0);
+	long pos = -1, best = -1;
+	uint32_t found = 0, newest = 0;
+
+	while ((pos = slot_scan_from(m, &found,
+			pos < 0 ? 0 : (uint64_t)pos + m->info.erasesize)) >= 0) {
+		if (best < 0 || found > newest) {
+			best = pos;
+			newest = found;
+		}
+	}
+	if (serial && best >= 0)
+		*serial = newest;
+	return best;
 }
 
 static uint32_t max_serial(void)
@@ -715,14 +706,35 @@ static const char *slot_verify(struct mtd *m, const uint8_t *hdr)
 	return NULL;
 }
 
-static const char *slot_verify_at(struct mtd *m, const uint8_t *hdr, long hpos)
-{
-	if (rd32(hdr, H_FW_SIZE) == E2631_SLOT26_BODY) {
-		struct e2631_slot26_map map;
+enum slot_layout { SLOT_LAYOUT_UNREADABLE = -1, SLOT_LAYOUT_VENDOR, SLOT_LAYOUT_FIXED, SLOT_LAYOUT_VAR };
 
-		if (slot26_payload_plan(m, hdr, hpos, &map))
-			return "26 MiB payload does not fit before the version header";
-	}
+static enum slot_layout slot_layout(struct mtd *m)
+{
+	struct e2631_slot26_map map;
+	uint8_t name[32];
+
+	if (m->info.erasesize != E2631_SLOT_ERASESIZE ||
+	    e2631_slot26_collect(&map, slot26_bad, m, 1, E2631_SLOT26_HEADER_LIMIT) ||
+	    pread(m->fd, name, sizeof(name), slot_ofs(m, map.phys[0] + KERNEL_MAGIC_SIZE + 32)) !=
+		    (ssize_t)sizeof(name))
+		return SLOT_LAYOUT_UNREADABLE;
+	if (!memcmp(name, E2631_SLOT_VAR_KERNEL_NAME, sizeof(E2631_SLOT_VAR_KERNEL_NAME)))
+		return SLOT_LAYOUT_VAR;
+	if (!memcmp(name, "E2631-slot26", sizeof("E2631-slot26")))
+		return SLOT_LAYOUT_FIXED;
+	return SLOT_LAYOUT_VENDOR;
+}
+
+static const char *slot_verify_at(struct mtd *m, const uint8_t *hdr, long hpos,
+				  enum slot_layout layout)
+{
+	struct e2631_slot26_map map;
+
+	if (layout == SLOT_LAYOUT_UNREADABLE)
+		return "cannot identify the slot layout";
+	if ((layout == SLOT_LAYOUT_VAR || layout == SLOT_LAYOUT_FIXED) &&
+	    slot26_payload_plan(m, hdr, hpos, &map))
+		return "mapped payload does not fit before the version header";
 	return slot_verify(m, hdr);
 }
 
@@ -758,80 +770,33 @@ static int write_block(struct mtd *m, uint64_t ofs, const uint8_t *buf,
 	return 0;
 }
 
-/*
- * Erase every good block of the slot, as the vendor flasher does. A header an
- * older firmware left behind would otherwise still look valid to cspboot and
- * take precedence over the new one.
- */
-static void check_slot_block(struct mtd *m, uint64_t ofs)
-{
-	int status = mtd_bad_status(m, ofs);
-
-	if (status < 0)
-		die("cannot read required slot block status");
-	if (status) {
-		fprintf(stderr, "bad block at required slot offset %#llx\n",
-			(unsigned long long)ofs);
-		errno = ENOSPC;
-		die("firmware cannot be written at the boot offsets");
-	}
-}
-
-static void erase_slot(struct mtd *m, uint64_t required, uint64_t header_ofs)
-{
-	uint32_t bs = m->info.erasesize;
-	long header = slot_scan(m, NULL);
-
-	/* Clear the existing selector before changing any part of its body. */
-	if (header >= 0 && mtd_erase(m, header) < 0)
-		die("could not erase the previous version header");
-
-	for (uint64_t ofs = 0; ofs < m->span; ofs += bs) {
-		if (header >= 0 && ofs == (uint64_t)header)
-			continue;
-		if (!mtd_erase(m, ofs))
-			continue;
-		if (errno == EIO && mtd_bad_status(m, ofs) > 0) {
-			if (ofs < required || ofs == header_ofs) {
-				fprintf(stderr, "bad block at required slot offset %#llx\n",
-					(unsigned long long)ofs);
-				errno = ENOSPC;
-				die("firmware cannot be written at the boot offsets");
-			}
-			fprintf(stderr, "skipping bad block at unused slot offset %#llx\n",
-				(unsigned long long)ofs);
-			continue;
-		}
-		fprintf(stderr, "erase failed at slot offset %#llx\n", (unsigned long long)ofs);
-		die("firmware erase stopped");
-	}
-}
-
-static void slot26_recheck_map(struct mtd *m, const struct e2631_slot26_map *map)
+static void slot26_recheck_map(struct mtd *m, const struct e2631_slot26_map *map,
+			      uint32_t body)
 {
 	struct e2631_slot26_map current;
 
-	slot26_require_map(m, &current);
-	if (memcmp(map, &current, sizeof(current))) {
+	slot26_require_map(m, &current, body);
+	if (memcmp(map->phys, current.phys,
+		   (body / E2631_SLOT_ERASESIZE + 1) * sizeof(map->phys[0]))) {
 		errno = EIO;
 		die("bad-block map changed during the slot write");
 	}
 }
 
-static void erase_slot26(struct mtd *m)
+static void erase_slot26(struct mtd *m, uint64_t header_ofs)
 {
 	const uint32_t bs = m->info.erasesize;
 	bool headers[E2631_SLOT_SIZE / E2631_SLOT_ERASESIZE] = { false };
 	long hpos;
 
 	/* Invalidate every old selector before modifying its payload. */
-	for (hpos = slot_scan(m, NULL); hpos >= 0;
+	for (hpos = slot_scan_from(m, NULL, 0); hpos >= 0;
 	     hpos = slot_scan_from(m, NULL, (uint64_t)hpos + bs))
 		headers[hpos / bs] = true;
 	for (uint64_t ofs = 0; ofs < m->span; ofs += bs)
 		if (headers[ofs / bs] && mtd_erase(m, ofs) < 0)
 			die("could not erase a previous version header");
-	for (uint64_t ofs = 0; ofs < m->span; ofs += bs) {
+	for (uint64_t ofs = 0; ofs <= header_ofs; ofs += bs) {
 		int bad = mtd_bad_status(m, ofs);
 
 		if (bad < 0)
@@ -839,7 +804,7 @@ static void erase_slot26(struct mtd *m)
 		if (bad || headers[ofs / bs])
 			continue;
 		if (mtd_erase(m, ofs) < 0)
-			die("26 MiB slot erase stopped");
+			die("firmware slot erase stopped");
 	}
 }
 
@@ -848,7 +813,7 @@ static void write_slot_image(struct mtd *m, const struct package *p, const uint8
 {
 	uint32_t bs = m->info.erasesize;
 	uint64_t ofs = 0;
-	uint64_t header_ofs = ((uint64_t)p->body_len + bs - 1) / bs * bs;
+	uint64_t header_ofs = map->phys[p->body_len / bs];
 	uint64_t kernel_end = KERNEL_MAGIC_SIZE + (uint64_t)rd32(hdr, H_KERNEL_SIZE);
 	uint32_t koff = rd32(hdr, H_KERNEL_FILEOFS), foff = rd32(hdr, H_FS_FILEOFS);
 	uint64_t rootfs_end = KERNEL_MAGIC_SIZE + (uint64_t)(foff - koff) + rd32(hdr, H_FS_SIZE);
@@ -865,18 +830,9 @@ static void write_slot_image(struct mtd *m, const struct package *p, const uint8
 	if (!blk)
 		die("out of memory");
 	readback = blk + bs;
-	if (map) {
-		header_ofs = map->phys[E2631_SLOT26_BODY_BLOCKS];
-		slot26_recheck_map(m, map);
-		erase_slot26(m);
-		slot26_recheck_map(m, map);
-	} else {
-		/* Legacy images need the original physical boot offsets. */
-		for (uint64_t pos = 0; pos < content_len; pos += bs)
-			check_slot_block(m, pos);
-		check_slot_block(m, header_ofs);
-		erase_slot(m, content_len, header_ofs);
-	}
+	slot26_recheck_map(m, map, p->body_len);
+	erase_slot26(m, header_ofs);
+	slot26_recheck_map(m, map, p->body_len);
 	for (; ofs < content_len; ofs += bs) {
 		const uint8_t *chunk = p->body + ofs;
 		size_t n = content_len - ofs < bs ? content_len - ofs : bs;
@@ -886,7 +842,7 @@ static void write_slot_image(struct mtd *m, const struct package *p, const uint8
 			memcpy(blk, chunk, n);
 			chunk = blk;
 		}
-		if (write_block(m, map ? e2631_slot26_phys(map, ofs) : ofs,
+		if (write_block(m, e2631_slot26_phys(map, ofs),
 				chunk, readback) < 0)
 			die("firmware write stopped");
 	}
@@ -897,8 +853,7 @@ static void write_slot_image(struct mtd *m, const struct package *p, const uint8
 		fprintf(stderr, "e2631-fwslot: body verification failed (%s)\n", why);
 		exit(1);
 	}
-	if (map)
-		slot26_recheck_map(m, map);
+	slot26_recheck_map(m, map, p->body_len);
 
 	memset(blk, 0xff, bs);
 	memcpy(blk, hdr, VER_HDR_SIZE);
@@ -955,7 +910,7 @@ static int retitle_slot(int slot, uint32_t serial)
 	memcpy(old, hdr, sizeof(old));
 
 	/* cspboot does not fall back: never point it at a broken slot. */
-	why = slot_verify_at(&m, hdr, hpos);
+	why = slot_verify_at(&m, hdr, hpos, slot_layout(&m));
 	if (why) {
 		fprintf(stderr, "e2631-fwslot: slot %d is damaged (%s), not switching\n",
 			slot, why);
@@ -994,7 +949,7 @@ static int retitle_slot(int slot, uint32_t serial)
 		 * and nothing falls back on its own.
 		 */
 		mtd_read(&m, hpos, hdr, sizeof(hdr));
-		why = slot_verify_at(&m, hdr, hpos);
+		why = slot_verify_at(&m, hdr, hpos, slot_layout(&m));
 		if (why) {
 			fprintf(stderr, "e2631-fwslot: slot %d header reads back damaged (%s)\n",
 				slot, why);
@@ -1058,6 +1013,7 @@ struct slot_state {
 	bool known;		/* a device reaches the slot at all */
 	enum slot_identity identity;
 	bool intact;
+	enum slot_layout layout;
 	long hpos;
 	uint8_t hdr[VER_HDR_SIZE];
 	const char *damage;	/* slot_verify() verdict when not intact */
@@ -1076,8 +1032,11 @@ static void slot_state_read(int s, struct slot_state *st)
 	st->hpos = hpos;
 	if (hpos >= 0) {
 		mtd_read(&m, hpos, st->hdr, sizeof(st->hdr));
+		st->layout = slot_layout(&m);
 		st->identity = header_identity(st->hdr);
-		st->damage = slot_verify_at(&m, st->hdr, hpos);
+		if (st->layout == SLOT_LAYOUT_VAR || st->layout == SLOT_LAYOUT_FIXED)
+			st->identity = ID_OURS;
+		st->damage = slot_verify_at(&m, st->hdr, hpos, st->layout);
 		st->intact = st->identity != ID_EMPTY && !st->damage;
 	}
 	close(m.fd);
@@ -1087,7 +1046,8 @@ static const char *upgrade_guard(const struct slot_state *other)
 {
 	if (!other->known)
 		return "cannot read the factory fallback slot";
-	if (other->identity != ID_VENDOR)
+	if (other->identity != ID_VENDOR || other->layout != SLOT_LAYOUT_VENDOR ||
+	    memcmp(other->hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1))
 		return "the other slot does not contain a factory system";
 	if (!other->intact)
 		return "the factory fallback slot failed integrity verification";
@@ -1104,9 +1064,6 @@ static FILE *native_open_image(const char *path, const char *member, pid_t *pid)
 {
 	int output[2];
 
-	*pid = 0;
-	if (!member)
-		return fopen(path, "rb");
 	if (pipe(output) < 0)
 		die("could not create a native image pipe");
 	*pid = fork();
@@ -1124,39 +1081,9 @@ static FILE *native_open_image(const char *path, const char *member, pid_t *pid)
 	return fdopen(output[0], "rb");
 }
 
-struct installed_region {
-	struct mtd *m;
-	uint64_t offset;
-	size_t size;
-	const struct e2631_slot26_map *map;
-};
-
-static void native_compare(const struct installed_region *region, size_t offset,
-			   const uint8_t *data, size_t size)
-{
-	uint8_t installed[4096];
-
-	if (!region || offset >= region->size)
-		return;
-	if (size > region->size - offset)
-		size = region->size - offset;
-	while (size) {
-		size_t count = size < sizeof(installed) ? size : sizeof(installed);
-
-		slot_read(region->m, region->map, region->offset + offset, installed, count);
-		if (memcmp(installed, data, count)) {
-			errno = EINVAL;
-			die("slot identity recovery requires reinstalling the exact running ZWRT image");
-		}
-		data += count;
-		offset += count;
-		size -= count;
-	}
-}
-
 static size_t native_read_image(const char *path, const char *member, uint8_t *body,
 			       uint8_t *header, size_t header_len, size_t limit,
-			       uint32_t *payload_crc, const struct installed_region *region)
+			       uint32_t *payload_crc)
 {
 	uint8_t chunk[32 * 1024];
 	uint32_t crc = 0xffffffffu;
@@ -1169,7 +1096,6 @@ static size_t native_read_image(const char *path, const char *member, uint8_t *b
 		die(path);
 	if (fread(header, 1, header_len, f) != header_len)
 		die("invalid native image header");
-	native_compare(region, 0, header, header_len);
 	if (body)
 		memcpy(body, header, header_len);
 	while (len < limit) {
@@ -1178,14 +1104,13 @@ static size_t native_read_image(const char *path, const char *member, uint8_t *b
 		count = fread(chunk, 1, count, f);
 		if (!count)
 			break;
-		native_compare(region, len, chunk, count);
 		if (payload_crc)
 			crc = crc32_update(crc, chunk, count);
 		if (body)
 			memcpy(body + len, chunk, count);
 		len += count;
 	}
-	if ((region && len < region->size) || fgetc(f) != EOF || ferror(f))
+	if (fgetc(f) != EOF || ferror(f))
 		die("invalid native image size or read failure");
 	fclose(f);
 	if (pid) {
@@ -1204,110 +1129,88 @@ static size_t native_read_image(const char *path, const char *member, uint8_t *b
  * No vendor upload package is generated. The legacy boot CRC fields describe
  * the new payload; old data is left on the other slot and in userdata.
  */
-static int cmd_native(const char *kernel, const char *rootfs, bool check,
-		      uint32_t header_offset)
+#define NATIVE_DIR "sysupgrade-" E2631_SLOT_VAR_BOARD "/"
+#define NATIVE_CONTROL "BOARD=" E2631_SLOT_VAR_BOARD "\nOVERLAY_BLOCKS="
+
+static uint32_t native_overlay(const char *path)
+{
+	const char prefix[] = NATIVE_CONTROL;
+	uint8_t control[sizeof(prefix) - 1 + 4];
+	unsigned int blocks = 0;
+
+	native_read_image(path, NATIVE_DIR "CONTROL", NULL, control,
+			  sizeof(control), sizeof(control), NULL);
+	if (memcmp(control, prefix, sizeof(prefix) - 1) || control[sizeof(control) - 1] != '\n')
+		die("invalid E2631 variable-slot CONTROL member");
+	for (size_t pos = sizeof(prefix) - 1; pos < sizeof(control) - 1; pos++) {
+		if (control[pos] < '0' || control[pos] > '9')
+			die("invalid E2631 overlay block count");
+		blocks = blocks * 10 + control[pos] - '0';
+	}
+	if (blocks < E2631_SLOT_OVERLAY_MIN / E2631_SLOT_ERASESIZE ||
+	    blocks >= (E2631_SLOT26_BODY - E2631_SLOT_ROOTFS) / E2631_SLOT_ERASESIZE)
+		die("E2631 overlay reservation does not fit in the slot");
+	return blocks * E2631_SLOT_ERASESIZE;
+}
+
+static int cmd_native(const char *path, bool check)
 {
 	static const uint8_t marker[16] = {
 		0x33, 0x33, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xcc,
 		0x88, 0x88, 0x88, 0x88, 0xdd, 0xdd, 0xdd, 0xdd,
 	};
-	const size_t kmax = openwrt_rootfs_offset - KERNEL_MAGIC_SIZE;
-	const size_t rmax = header_offset - openwrt_rootfs_offset;
+	const size_t kmax = E2631_SLOT_ROOTFS - KERNEL_MAGIC_SIZE;
 	const size_t block = E2631_SLOT_ERASESIZE;
 	const size_t kofs = OUTER_HDR_SIZE + VER_HDR_SIZE + KERNEL_MAGIC_SIZE;
-	const char *board = header_offset == E2631_SLOT26_BODY ? "zte_zxhn-e2631-26m" :
-			    header_offset == expanded_header_offset ? "zte_zxhn-e2631-27m" :
-			    "zte_zxhn-e2631";
+	uint32_t overlay = native_overlay(path);
+	size_t rmax = E2631_SLOT26_BODY - E2631_SLOT_ROOTFS - overlay;
 	struct slot_state current, fallback;
-	struct package p = { .body_len = header_offset };
+	struct package p = { 0 };
 	uint8_t hdr[VER_HDR_SIZE], uimage[64], squashfs[96], *k = NULL, *rf = NULL;
 	size_t klen, rlen, rend;
 	uint64_t used;
 	uint32_t payload_crc, kernel_crc, serial;
 	struct mtd m;
-	struct installed_region existing_kernel, existing_root;
 	struct e2631_slot26_map map;
-	const struct e2631_slot26_map *read_map = NULL, *write_map = NULL;
-	char member[64];
-	bool recover_identity;
 	int running = slot_index(running_slot_offset());
+	const char *why;
 
+	if (rmax < block)
+		die("E2631 image has no room for SquashFS");
 	if (running < 0)
 		die("native upgrade cannot identify the running slot");
 	slot_state_read(running, &current);
 	slot_state_read(running ^ 1, &fallback);
-	/* Only a byte-identical native reinstall can repair the identity of
-	 * a running ZWRT payload carrying a factory display version.
-	 */
-	recover_identity = header_offset != openwrt_header_offset && !rootfs &&
-		current.identity == ID_VENDOR &&
-		rd32(current.hdr, H_FW_SIZE) == header_offset;
-	if (!current.intact || (current.identity != ID_OURS && !recover_identity) ||
+	if (!current.intact || current.layout != SLOT_LAYOUT_VAR ||
 	    memcmp(current.hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1) ||
-	    rd32(current.hdr, H_BOOT_INCLUDED) ||
-	    (rd32(current.hdr, H_FW_SIZE) != openwrt_header_offset &&
-	     rd32(current.hdr, H_FW_SIZE) != expanded_header_offset &&
-	     rd32(current.hdr, H_FW_SIZE) != E2631_SLOT26_BODY) ||
-	    rd32(current.hdr, H_KERNEL_FILEOFS) != kofs ||
-	    rd32(current.hdr, H_FS_FILEOFS) != OUTER_HDR_SIZE + VER_HDR_SIZE + openwrt_rootfs_offset ||
+	    rd32(current.hdr, H_SLOT_START) != slot_start[running] ||
 	    rd32(current.hdr, H_SLOT0) != slot_start[0] ||
 	    rd32(current.hdr, H_SLOT1) != slot_start[1])
-		die("native upgrade requires an intact existing E2631 ZWRT slot");
-	if (upgrade_guard(&fallback))
-		die("native upgrade requires an intact factory fallback slot");
-
-	slot_open_or_die(&m, running, false);
-	if (m.base || m.info.size != slot_span || m.info.erasesize != block)
-		die("native upgrade requires a whole E2631 slot partition");
-	if (rd32(current.hdr, H_FW_SIZE) == E2631_SLOT26_BODY) {
-		if (slot26_payload_plan(&m, current.hdr, current.hpos, &map))
-			die("cannot map the running 26 MiB payload");
-		read_map = &map;
-	}
-	slot_read(&m, read_map, KERNEL_MAGIC_SIZE, uimage, sizeof(uimage));
-	slot_read(&m, read_map, openwrt_rootfs_offset, squashfs, sizeof(squashfs));
-	if (native_be32(uimage) != 0x27051956 || memcmp(squashfs, "hsqs", 4))
-		die("running slot does not contain an OpenWrt uImage and SquashFS");
-	if (recover_identity) {
-		uint64_t running_fs_size = rd32(squashfs, 40) | (uint64_t)rd32(squashfs, 44) << 32;
-		uint32_t running_kernel_size = native_be32(uimage + 12);
-
-		if ((!read_map && current.hpos != (long)header_offset) ||
-		    rd32(current.hdr, H_SLOT_START) != slot_start[running] ||
-		    running_kernel_size < 1 || running_kernel_size > kmax - sizeof(uimage) ||
-		    running_fs_size < sizeof(squashfs) || running_fs_size >= rmax)
-			die("running slot geometry is invalid for identity recovery");
-		existing_kernel = (struct installed_region){&m, KERNEL_MAGIC_SIZE,
-							    running_kernel_size + sizeof(uimage),
-							    read_map};
-		existing_root = (struct installed_region){&m, openwrt_rootfs_offset,
-							  (size_t)running_fs_size, read_map};
-	}
+		die("native upgrade requires an intact running E2631 variable-slot image");
+	why = upgrade_guard(&fallback);
+	if (why)
+		die(why);
 
 	if (!check) {
-		p.body = p.data = malloc(p.body_len);
+		p.body = p.data = malloc(E2631_SLOT26_BODY);
 		if (!p.body)
 			die("native slot buffer allocation failed");
 		k = p.data + KERNEL_MAGIC_SIZE;
-		rf = p.data + openwrt_rootfs_offset;
-		memset(p.data, 0xff, p.body_len);
+		rf = p.data + E2631_SLOT_ROOTFS;
+		memset(p.data, 0xff, E2631_SLOT26_BODY);
 		memcpy(p.data, marker, sizeof(marker));
 	}
 
-	snprintf(member, sizeof(member), "sysupgrade-%s/kernel", board);
-	klen = native_read_image(kernel, rootfs ? NULL : member,
-				 k, uimage, sizeof(uimage), kmax, &payload_crc,
-				 recover_identity ? &existing_kernel : NULL);
+	klen = native_read_image(path, NATIVE_DIR "kernel", k, uimage, sizeof(uimage),
+				 kmax, &payload_crc);
 	if (native_be32(uimage) != 0x27051956 ||
 	    native_be32(uimage + 12) != klen - sizeof(uimage) ||
 	    native_be32(uimage + 16) != 0x40008000 ||
 	    native_be32(uimage + 20) != 0x40008000 ||
 	    memcmp(uimage + 28, "\005\002\002\000", 4) ||
-	    native_be32(uimage + 24) != payload_crc)
-		die("invalid persistent ARM uImage payload");
-	if ((!memcmp(uimage + 32, "E2631-slot26", sizeof("E2631-slot26"))) !=
-	    (header_offset == E2631_SLOT26_BODY))
-		die("persistent kernel and slot layout do not match");
+	    native_be32(uimage + 24) != payload_crc ||
+	    memcmp(uimage + 32, E2631_SLOT_VAR_KERNEL_NAME, sizeof(E2631_SLOT_VAR_KERNEL_NAME)))
+		die("invalid E2631 variable-slot ARM uImage");
 	kernel_crc = native_be32(uimage + 4);
 	memset(uimage + 4, 0, 4);
 	if (kernel_crc != crc32(uimage, sizeof(uimage)))
@@ -1315,46 +1218,34 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check,
 	if (!check)
 		memset(k + klen, 0, kmax - klen);
 
-	snprintf(member, sizeof(member), "sysupgrade-%s/root", board);
-	rlen = native_read_image(rootfs ? rootfs : kernel, rootfs ? NULL : member,
-				 rf, squashfs, sizeof(squashfs), rmax, NULL,
-				 recover_identity ? &existing_root : NULL);
+	rlen = native_read_image(path, NATIVE_DIR "root", rf, squashfs, sizeof(squashfs),
+				 rmax, NULL);
 	if (memcmp(squashfs, "hsqs", 4))
 		die("native rootfs must be SquashFS");
 	used = rd32(squashfs, 40) | (uint64_t)rd32(squashfs, 44) << 32;
 	if (used < sizeof(squashfs) || used > rlen)
 		die("invalid SquashFS extent");
 	rend = ((size_t)used + block - 1) / block * block;
-	if (rend > rmax - block || rlen > rend)
-		die("native image leaves insufficient room for the internal overlay");
-	if (recover_identity) {
-		if (klen != existing_kernel.size || used != existing_root.size)
-			die("slot identity recovery requires the same kernel and SquashFS lengths");
-		puts("Slot identity recovery: native kernel and SquashFS match the installed image");
-	}
-	close(m.fd);
+	p.body_len = E2631_SLOT_ROOTFS + rend + overlay;
+	if (rlen > rend || !e2631_slot_layout_valid(p.body_len, rend))
+		die("E2631 image exceeds the 26 MiB logical slot limit");
+	if (!check)
+		memset(rf + used, 0xff, rend - used);
 
 	slot_open_or_die(&m, running, !check);
 	if (m.base || m.info.size != slot_span || m.info.erasesize != block)
 		die("native upgrade requires a whole E2631 slot partition");
-	if (header_offset == E2631_SLOT26_BODY) {
-		slot26_require_map(&m, &map);
-		write_map = &map;
-	} else {
-		for (uint64_t pos = 0; pos < openwrt_rootfs_offset + rend; pos += block)
-			check_slot_block(&m, pos);
-		check_slot_block(&m, header_offset);
-	}
+	slot26_require_map(&m, &map, p.body_len);
 
 	if (!check) {
 		memcpy(hdr, current.hdr, sizeof(hdr));
 		memset(hdr + H_VERSION, 0, 32);
 		memcpy(hdr + H_VERSION, ZWRT_SLOT_VERSION, sizeof(ZWRT_SLOT_VERSION) - 1);
-		wr32(hdr, H_FW_SIZE, header_offset);
+		wr32(hdr, H_FW_SIZE, p.body_len);
 		wr32(hdr, H_KERNEL_FILEOFS, kofs);
 		wr32(hdr, H_KERNEL_SIZE, kmax);
 		wr32(hdr, H_KERNEL_CRC, crc32(k, kmax));
-		wr32(hdr, H_FS_FILEOFS, OUTER_HDR_SIZE + VER_HDR_SIZE + openwrt_rootfs_offset);
+		wr32(hdr, H_FS_FILEOFS, OUTER_HDR_SIZE + VER_HDR_SIZE + E2631_SLOT_ROOTFS);
 		wr32(hdr, H_FS_SIZE, rend);
 		wr32(hdr, H_FS_CRC, crc32(rf, rend));
 		wr32(hdr, H_CRC, crc32(hdr, H_CRC));
@@ -1366,11 +1257,14 @@ static int cmd_native(const char *kernel, const char *rootfs, bool check,
 		wr32(hdr, H_SERIAL, serial + 1);
 		wr32(hdr, H_NEW, 1);
 		wr32(hdr, H_CRC2, crc32(hdr, H_CRC2));
-		write_slot_image(&m, &p, hdr, write_map);
+		write_slot_image(&m, &p, hdr, &map);
 	}
 	close(m.fd);
 	free(p.data);
-	printf("E2631 native slot %d: %s\n", running, check ? "preflight passed" : "write verified");
+	printf("E2631 native slot %d: %s (%u good blocks, header at +%#x)\n", running,
+	       check ? "preflight passed" : "write verified",
+	       p.body_len / E2631_SLOT_ERASESIZE + 1,
+	       map.phys[p.body_len / E2631_SLOT_ERASESIZE]);
 	return 0;
 }
 
@@ -1403,30 +1297,6 @@ static int cmd_upgrade_check(void)
 	}
 	printf("ok: running slot %d with an intact vendor fallback in slot %d\n",
 	       running, running ^ 1);
-	return 0;
-}
-
-/* The original web UI does not call this check. Run in the original kernel
- * before its flasher is started so the NAND bad-block view matches.
- */
-static int cmd_slot26_check_target(void)
-{
-	struct e2631_slot26_map map;
-	struct slot_state stock;
-	struct mtd m;
-	int running = slot_index(running_slot_offset());
-
-	if (running < 0 || slot_mtd(0) >= 0 || slot_mtd(1) >= 0)
-		die("cannot identify the running stock slot");
-	slot_state_read(running, &stock);
-	if (stock.identity != ID_VENDOR || !stock.intact)
-		die("26 MiB first-install preflight requires an intact running stock slot");
-	slot_open_or_die(&m, running ^ 1, false);
-	slot26_require_map(&m, &map);
-	close(m.fd);
-	printf("E2631 target slot %d: %u skipped blocks, physical header offset %#x\n",
-	       running ^ 1, (map.phys[E2631_SLOT26_BODY_BLOCKS] - E2631_SLOT26_BODY) /
-	       E2631_SLOT_ERASESIZE, map.phys[E2631_SLOT26_BODY_BLOCKS]);
 	return 0;
 }
 
@@ -1469,7 +1339,7 @@ static void slot_info_read(int s, struct slot_info *si)
 	if (si->hpos >= 0) {
 		si->valid = true;
 		mtd_read(&m, si->hpos, si->hdr, sizeof(si->hdr));
-		si->broken = slot_verify_at(&m, si->hdr, si->hpos);
+		si->broken = slot_verify_at(&m, si->hdr, si->hpos, slot_layout(&m));
 	}
 	close(m.fd);
 }
@@ -1571,22 +1441,16 @@ int main(int argc, char **argv)
 	crc_init();
 	if (argc == 2 && !strcmp(argv[1], "userdata-state"))
 		return cmd_userdata_state();
-	if ((argc == 3 || argc == 4) &&
+	if (argc == 3 &&
 	    (!strcmp(argv[1], "native-check") || !strcmp(argv[1], "native-upgrade"))) {
 		bool check = !strcmp(argv[1], "native-check");
 
 		if (!check)
 			lock_slot_write();
-		if (argc == 4 && !strcmp(argv[2], "--26m"))
-			return cmd_native(argv[3], NULL, check, E2631_SLOT26_BODY);
-		if (argc == 4 && !strcmp(argv[2], "--27m"))
-			return cmd_native(argv[3], NULL, check, expanded_header_offset);
-		return cmd_native(argv[2], argv[3], check, openwrt_header_offset);
+		return cmd_native(argv[2], check);
 	}
 	if (argc == 2 && !strcmp(argv[1], "upgrade-check"))
 		return cmd_upgrade_check();
-	if (argc == 2 && !strcmp(argv[1], "slot26-check-target"))
-		return cmd_slot26_check_target();
 	if (argc == 2 && !strcmp(argv[1], "switch")) {
 		lock_slot_write();
 		return cmd_switch();
@@ -1601,10 +1465,9 @@ int main(int argc, char **argv)
 		return cmd_info(true);
 
 	fprintf(stderr,
-		"usage: e2631-fwslot native-check [--26m|--27m] <sysupgrade.tar>    verify the image and slot prerequisites\n"
-		"       e2631-fwslot native-upgrade [--26m|--27m] <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
+		"usage: e2631-fwslot native-check <sysupgrade.tar>    verify the image and slot prerequisites\n"
+		"       e2631-fwslot native-upgrade <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
 		"       e2631-fwslot upgrade-check                  verify the factory fallback slot\n"
-		"       e2631-fwslot slot26-check-target             check the inactive slot from stock\n"
 		"       e2631-fwslot switch                         verify and select the other slot\n"
 		"       e2631-fwslot boot <0|1>                     verify and select the named slot\n"
 		"       e2631-fwslot info [-j]                      show both slots\n"

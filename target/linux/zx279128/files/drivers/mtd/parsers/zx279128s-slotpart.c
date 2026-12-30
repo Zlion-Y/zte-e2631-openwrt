@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Parse a bootloader-managed pair of firmware slots described by device tree.
- * Rebase legacy rootfs partitions or expose the logical 26 MiB rootfs.
+ * Rebase legacy rootfs partitions or expose an E2631 logical rootfs.
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -167,16 +167,20 @@ static bool zx_slot26_scan(struct mtd_info *master, struct zx_slotpart_in *in,
 	struct zx_slot26_flash flash = { .master = master, .base = in->base[slot] };
 	const struct e2631_slot26_map *map = &cand->map;
 	u8 uimage[64], squash[ZX_SP_SQUASHFS_HEADER_SIZE], *hdr = in->hdr[slot];
-	u32 pos, hpos = 0, fs_size;
+	u32 pos, hpos = 0, fs_size, body;
 
-	for (pos = E2631_SLOT26_BODY; pos <= E2631_SLOT26_HEADER_LIMIT;
+	for (pos = E2631_SLOT_ROOTFS + E2631_SLOT_OVERLAY_MIN + E2631_SLOT_ERASESIZE;
+	     pos <= E2631_SLOT26_HEADER_LIMIT;
 	     pos += E2631_SLOT_ERASESIZE) {
 		int bad = zx_slot26_bad(&flash, pos);
 
 		if (bad < 0)
 			return false;
-		if (bad || !zx_slotpart_read(master, flash.base + pos, ZX_SP_HDR_SIZE, scratch) ||
-		    !zx_sp_expanded_header_valid(scratch, flash.base, E2631_SLOT26_BODY,
+		if (bad || !zx_slotpart_read(master, flash.base + pos, ZX_SP_HDR_SIZE, scratch))
+			continue;
+		body = zx_sp_rd32(scratch, 0x30);
+		if (pos < body || !e2631_slot_layout_valid(body, zx_sp_rd32(scratch, 0x40)) ||
+		    !zx_sp_expanded_header_valid(scratch, flash.base, body,
 						E2631_SLOT_ROOTFS) ||
 		    zx_sp_rd32(scratch, 0x4c) != in->base[0] ||
 		    zx_sp_rd32(scratch, 0x5c) != in->base[1] ||
@@ -191,19 +195,20 @@ static bool zx_slot26_scan(struct mtd_info *master, struct zx_slotpart_in *in,
 	if (!hpos)
 		return false;
 
+	body = zx_sp_rd32(hdr, 0x30);
 	fs_size = zx_sp_rd32(hdr, 0x40);
-	if (e2631_slot26_payload_map(&cand->map, zx_slot26_bad, &flash, fs_size, hpos))
+	if (e2631_slot26_payload_map(&cand->map, zx_slot26_bad, &flash, body, fs_size, hpos))
 		return false;
 
 	if (!zx_slotpart_read(master, flash.base + e2631_slot26_phys(map, 32),
 			      sizeof(uimage), uimage) ||
 	    memcmp(uimage, "\x27\x05\x19\x56", 4) ||
-	    memcmp(uimage + 32, "E2631-slot26", sizeof("E2631-slot26")) ||
+	    memcmp(uimage + 32, E2631_SLOT_VAR_KERNEL_NAME, sizeof(E2631_SLOT_VAR_KERNEL_NAME)) ||
 	    !zx_slotpart_read(master, flash.base + e2631_slot26_phys(map, E2631_SLOT_ROOTFS),
 			      sizeof(squash), squash))
 		return false;
 
-	if (zx_sp_overlay_offset(squash, E2631_SLOT26_BODY - E2631_SLOT_ROOTFS,
+	if (zx_sp_overlay_offset(squash, body - E2631_SLOT_ROOTFS,
 				 E2631_SLOT_ERASESIZE) != fs_size ||
 	    !zx_slot26_crc(&flash, map, 32, E2631_SLOT_ROOTFS - 32,
 			   zx_sp_rd32(hdr, 0x3c), scratch) ||
@@ -256,7 +261,7 @@ static int zx_slotpart_parse(struct mtd_info *master,
 	}
 
 	of_property_read_u32(np, "zte,expanded-hdr-delta", &expanded);
-	require_slot26 = of_property_read_bool(np, "zte,require-slot26-map");
+	require_slot26 = of_property_read_bool(np, "zte,require-variable-slot-map");
 	if (expanded && (expanded <= in->hdr_delta ||
 	    !master->erasesize || !IS_ALIGNED(expanded, master->erasesize))) {
 		ret = -EINVAL;
@@ -337,7 +342,7 @@ decide:
 	zx_slotpart_decide(in, &dec);
 	if (require_slot26) {
 		if (dec.active < 0) {
-			pr_err("no verified 26 MiB slot matches the NAND good-block map\n");
+			pr_err("no verified E2631 variable slot matches the NAND good-block map\n");
 			ret = -EINVAL;
 			goto out_parts;
 		}
@@ -390,10 +395,9 @@ decide:
 			rootfs->size = after_root - blocks[0];
 			overlay_ofs = base + after_root;
 			overlay_size = in->actual_hdr_delta[dec.active] - after_root;
-			pr_info("slot %d: rootfs at %#llx, header at %#llx (%u skipped blocks)\n",
+			pr_info("slot %d: rootfs at %#llx, header at %#llx (logical %#x)\n",
 				dec.active, rootfs->ofs, base + in->actual_hdr_delta[dec.active],
-				(in->actual_hdr_delta[dec.active] - E2631_SLOT26_BODY) /
-				E2631_SLOT_ERASESIZE);
+				zx_sp_rd32(in->hdr[dec.active], 0x30));
 		} else {
 			u64 data_offset = zx_slotpart_overlay_offset(master, rootfs);
 

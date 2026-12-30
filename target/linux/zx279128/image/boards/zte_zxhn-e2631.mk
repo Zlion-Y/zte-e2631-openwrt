@@ -14,20 +14,17 @@ define Build/e2631-ram-uimage
 	rm -f $@.handoff.o $@.handoff $@.payload
 endef
 
-define Build/e2631-expanded-slot-tar
-	sh $(TOPDIR)/scripts/sysupgrade-tar.sh \
-		--board zte_zxhn-e2631-27m --kernel $(IMAGE_KERNEL) --rootfs $(IMAGE_ROOTFS) $@
-endef
+E2631_OVERLAY_BLOCKS ?= 64
 
 define Build/e2631-slot26-kernel
 	cat $(KDIR)/$(KERNEL_NAME) $(KDIR)/image-zx279128s-zte-zxhn-e2631-slot26.dtb > $@
 endef
 
 define Build/e2631-slot26-tar
-	test "$$(stat -c%s $(IMAGE_ROOTFS))" -le $$((22 * 1024 * 1024 - 2 * 128 * 1024))
 	mv $@ $@.kernel
-	sh $(TOPDIR)/scripts/sysupgrade-tar.sh \
-		--board zte_zxhn-e2631-26m --kernel $@.kernel --rootfs $(IMAGE_ROOTFS) $@ && \
+	python3 $(TOPDIR)/scripts/e2631-variable-image.py \
+		--kernel $@.kernel --rootfs $(IMAGE_ROOTFS) \
+		--overlay-blocks $(E2631_OVERLAY_BLOCKS) --output $@ && \
 		rm -f $@.kernel
 endef
 
@@ -42,9 +39,8 @@ define Device/zte_zxhn-e2631
 	luci-light luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
 	luci-theme-design luci-app-e2631-stock luci-i18n-e2631-stock-zh-cn libustream-mbedtls \
 	zmeshd luci-app-zmesh zmesh-agent
-  IMAGES := sysupgrade.tar sysupgrade-27m.tar
-  IMAGE/sysupgrade.tar := e2631-slot26-kernel | uImage none -n E2631-slot26 | \
+  IMAGES := sysupgrade.tar
+  IMAGE/sysupgrade.tar := e2631-slot26-kernel | uImage none -n E2631-slot-v1 | \
 	check-size 4194272 | e2631-slot26-tar | append-metadata
-  IMAGE/sysupgrade-27m.tar := e2631-expanded-slot-tar | append-metadata
 endef
 TARGET_DEVICES += zte_zxhn-e2631

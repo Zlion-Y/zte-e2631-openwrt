@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Export E2631 26 MiB components from a normal ZWRT build."""
+"""Export E2631 variable-slot components from a normal ZWRT build."""
 
 import argparse
 import hashlib
@@ -21,11 +21,12 @@ def export_components(sysupgrade, initramfs, output):
     if output.exists():
         raise ValueError(f"output already exists: {output}")
     validate = runpy.run_path(str(SCRIPT_DIR / "check-e2631-ram-image.py"))["validate"]
-    slot_budget = runpy.run_path(str(SCRIPT_DIR / "check-e2631-slot-fit.py"))["slot_budget"]
+    helpers = runpy.run_path(str(SCRIPT_DIR / "e2631-variable-image.py"))
     validate(sysupgrade)
     validate(initramfs)
-    prefix = "sysupgrade-zte_zxhn-e2631-26m"
+    prefix = f"sysupgrade-{helpers['BOARD']}"
     with tarfile.open(sysupgrade, "r:") as archive:
+        control = archive.extractfile(f"{prefix}/CONTROL").read()
         kernel = archive.extractfile(f"{prefix}/kernel").read()
         root = archive.extractfile(f"{prefix}/root").read()
     if len(root) < 96:
@@ -33,7 +34,7 @@ def export_components(sysupgrade, initramfs, output):
     root_size = struct.unpack_from("<Q", root, 40)[0]
     if not 96 <= root_size <= len(root):
         raise ValueError("invalid SquashFS bytes_used")
-    budget = slot_budget(len(kernel) + 32, root_size)
+    budget = helpers["image_budget"](kernel, root, helpers["archive_overlay"](control))
     source = subprocess.check_output(
         ["git", "-C", str(SCRIPT_DIR.parent), "rev-parse", "HEAD"], text=True
     )
@@ -45,17 +46,20 @@ def export_components(sysupgrade, initramfs, output):
         (stage / "e2631-26m-slot-kernel.uImage").write_bytes(kernel)
         (stage / "e2631-26m-rootfs.squashfs").write_bytes(root[:root_size])
         shutil.copyfile(initramfs, stage / "e2631-26m-initramfs.uImage")
+        shutil.copyfile(sysupgrade, stage / "e2631-variable-sysupgrade.tar")
         (stage / "slot-budget.json").write_text(json.dumps(budget, indent=2) + "\n", encoding="utf-8")
         (stage / "SOURCE-SHA.txt").write_text(source, encoding="utf-8")
         for name in ("version.buildinfo", "feeds.buildinfo"):
             shutil.copyfile(sysupgrade.parent / name, stage / name)
         (stage / "说明.md").write_text(
-            "# E2631 ZWRT 26 MiB 组件\n\n"
+            "# E2631 ZWRT 可变槽位组件\n\n"
             "- `e2631-26m-slot-kernel.uImage` 是持久化内核。\n"
             "- `e2631-26m-rootfs.squashfs` 是只读根文件系统。\n"
             "- `e2631-26m-initramfs.uImage` 用于串口和 TFTP 的 RAM 启动。\n\n"
-            "每槽物理空间为 28 MiB，逻辑占用为 26 MiB（含版本头块），"
-            "预留 2 MiB 给 16 个 128 KiB 坏块。独立组件须由相应安装入口使用。\n",
+            "- `e2631-variable-sysupgrade.tar` 用于支持可变槽位的 ZWRT 原地升级。\n\n"
+            "每槽物理空间为 28 MiB，逻辑占用以 slot-budget.json 为准，"
+            "含版本头块且不超过 26 MiB。供有权使用的原厂封装流程选取"
+            "slot_body_bytes 作为正文长度。\n",
             encoding="utf-8",
         )
         sums = []

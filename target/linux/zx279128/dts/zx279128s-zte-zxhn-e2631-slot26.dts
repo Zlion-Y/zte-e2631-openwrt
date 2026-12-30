@@ -3,5 +3,5 @@
 #include "zx279128s-zte-zxhn-e2631-slot.dts"
 
 &e2631_partitions {
-	zte,require-slot26-map;
+	zte,require-variable-slot-map;
 };
