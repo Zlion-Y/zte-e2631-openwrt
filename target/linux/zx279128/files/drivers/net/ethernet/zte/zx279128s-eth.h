@@ -310,6 +310,10 @@ struct zx_eth_adapter {
 	u32			tx_pending;
 	u32			tx_pending_max;
 	u32			tx_queue_limited;
+	u32			tx_staged;
+	u32			tx_readback;
+	u32			tx_readback_mismatch;
+	u8			tx_scratch[1536];
 	u32			tx_complete_cnt;
 	u32			tx_done_excess;
 	u32			bmu_free_slots;

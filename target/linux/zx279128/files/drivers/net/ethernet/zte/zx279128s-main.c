@@ -57,6 +57,14 @@ static const struct kernel_param_ops zx_tx_queue_limit_ops = {
 module_param_cb(tx_queue_limit, &zx_tx_queue_limit_ops, &zx_tx_queue_limit, 0644);
 MODULE_PARM_DESC(tx_queue_limit, "maximum number of outstanding GMAC TX descriptors");
 
+static bool zx_tx_stage;
+module_param_named(tx_stage, zx_tx_stage, bool, 0644);
+MODULE_PARM_DESC(tx_stage, "stage GMAC TX payloads in normal memory");
+
+static bool zx_tx_verify;
+module_param_named(tx_verify, zx_tx_verify, bool, 0644);
+MODULE_PARM_DESC(tx_verify, "verify GMAC TX payloads before submission");
+
 /* ---- BMU helpers --------------------------------------------------- */
 
 /*
@@ -521,6 +529,9 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	adapter->tx_pending = 0;
 	adapter->tx_pending_max = 0;
 	adapter->tx_queue_limited = 0;
+	adapter->tx_staged = 0;
+	adapter->tx_readback = 0;
+	adapter->tx_readback_mismatch = 0;
 	adapter->tx_complete_cnt = 0;
 	adapter->tx_done_excess = 0;
 	adapter->bmu_free_slots = 0;
@@ -635,7 +646,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	u8 *buf_ptr;
 	int bp;
 
-	if (len > 1536) {
+	if (len > sizeof(adapter->tx_scratch)) {
 		dev_kfree_skb_any(skb);
 		dev_dstats_tx_dropped(netdev);
 		return NETDEV_TX_OK;
@@ -671,12 +682,22 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	buf_ptr = (u8 *)adapter->buffer_pool + ((u32)bp * ZX_BUF_SIZE) + 16;
-	if (skb_copy_bits(skb, 0, buf_ptr, len)) {
-		zx_bmu_free_bp(adapter, bp);
-		spin_unlock_bh(&adapter->tx_lock);
-		dev_dstats_tx_dropped(netdev);
-		dev_kfree_skb_any(skb);
-		return NETDEV_TX_OK;
+	if (READ_ONCE(zx_tx_stage)) {
+		if (skb_copy_bits(skb, 0, adapter->tx_scratch, len))
+			goto drop_buffer;
+		memcpy(buf_ptr, adapter->tx_scratch, len);
+		adapter->tx_staged++;
+	} else if (skb_copy_bits(skb, 0, buf_ptr, len)) {
+		goto drop_buffer;
+	}
+	if (READ_ONCE(zx_tx_verify)) {
+		adapter->tx_readback++;
+		if (skb_copy_bits(skb, 0, adapter->tx_scratch, len))
+			goto drop_buffer;
+		if (memcmp(buf_ptr, adapter->tx_scratch, len)) {
+			adapter->tx_readback_mismatch++;
+			goto drop_buffer;
+		}
 	}
 
 	tx_idx = adapter->tx_cur_idx % ZX_NUM_TX_DESC;
@@ -711,6 +732,13 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 	spin_unlock_bh(&adapter->tx_lock);
 	dev_dstats_tx_add(netdev, len);
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+
+drop_buffer:
+	zx_bmu_free_bp(adapter, bp);
+	spin_unlock_bh(&adapter->tx_lock);
+	dev_dstats_tx_dropped(netdev);
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
@@ -1234,6 +1262,9 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	seq_printf(s, "tx_queue_limit=%u tx_pending_max=%u tx_queue_limited=%u\n",
 		   READ_ONCE(zx_tx_queue_limit), READ_ONCE(adapter->tx_pending_max),
 		   READ_ONCE(adapter->tx_queue_limited));
+	seq_printf(s, "tx_staged=%u tx_readback=%u tx_readback_mismatch=%u\n",
+		   READ_ONCE(adapter->tx_staged), READ_ONCE(adapter->tx_readback),
+		   READ_ONCE(adapter->tx_readback_mismatch));
 	seq_printf(s, "rx_alias=%u rx_nobuf=%u rx_rel_fail=%u rx_bad=%u\n",
 		   adapter->rx_alias_cnt, adapter->rx_nobuf_cnt,
 		   adapter->rx_rel_fail, adapter->rx_bad_cnt);
