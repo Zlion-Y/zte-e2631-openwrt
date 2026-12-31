@@ -382,6 +382,7 @@ decide:
 			const u32 *blocks = mapped->map.phys + E2631_SLOT_ROOTFS / E2631_SLOT_ERASESIZE;
 			u64 base = in->base[dec.active];
 			u32 after_root = blocks[mapped->root_blocks - 1] + E2631_SLOT_ERASESIZE;
+			u32 overlay_start = after_root;
 			unsigned int j;
 
 			ret = -ENOMEM;
@@ -393,8 +394,14 @@ decide:
 				block_map[j] = blocks[j] - blocks[0];
 			rootfs->ofs = base + blocks[0];
 			rootfs->size = after_root - blocks[0];
-			overlay_ofs = base + after_root;
-			overlay_size = in->actual_hdr_delta[dec.active] - after_root;
+			/* fstools reads the first word to identify JFFS2. The
+			 * installer puts the backup in the first good block.
+			 */
+			while (overlay_start < in->actual_hdr_delta[dec.active] &&
+			       mtd_block_isbad(master, base + overlay_start) > 0)
+				overlay_start += E2631_SLOT_ERASESIZE;
+			overlay_ofs = base + overlay_start;
+			overlay_size = in->actual_hdr_delta[dec.active] - overlay_start;
 			pr_info("slot %d: rootfs at %#llx, header at %#llx (logical %#x)\n",
 				dec.active, rootfs->ofs, base + in->actual_hdr_delta[dec.active],
 				zx_sp_rd32(in->hdr[dec.active], 0x30));
