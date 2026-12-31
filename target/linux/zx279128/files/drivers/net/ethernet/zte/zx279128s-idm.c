@@ -621,7 +621,6 @@ int zx_idm_flow_port(struct zx_eth_adapter *adapter, struct net_device *dev)
 	if (!zx_idm_ready(adapter) || !READ_ONCE(zx_idm_down) ||
 	    !zx_idm_bridge(adapter, dev))
 		return -EOPNOTSUPP;
-	adapter->ppe_idm_flows++;
 	return ZX_IDM_BRPORT;
 }
 

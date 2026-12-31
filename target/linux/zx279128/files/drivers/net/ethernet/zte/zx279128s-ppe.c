@@ -579,6 +579,12 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		slot[1] = slot[0];
 	else if (test_bit(slot[1], adapter->ppe_hash_used)) {
 		adapter->ppe_add_hash_busy++;
+		if (brport == ZX_IDM_BRPORT)
+			adapter->ppe_add_hash_busy_idm++;
+		dev_dbg_ratelimited(adapter->dev,
+				    "PPE IPv4 slots busy: proto=%u %pI4:%u -> %pI4:%u port=%d slots=%u/%u\n",
+				    t.proto, &t.saddr, ntohs(t.sport), &t.daddr,
+				    ntohs(t.dport), brport, slot[0], slot[1]);
 		return -EBUSY;
 	}
 
@@ -639,6 +645,8 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		goto err_entry;
 	set_bit(e->hash, adapter->ppe_hash_used);
 	adapter->ppe_count++;
+	if (brport == ZX_IDM_BRPORT)
+		adapter->ppe_idm_flows++;
 	if (up) {
 		e->up = true;
 		e->up_proto = t.proto;

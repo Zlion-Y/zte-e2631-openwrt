@@ -308,6 +308,8 @@ struct zx_eth_adapter {
 
 	u32			tx_cur_idx;
 	u32			tx_pending;
+	bool			tx_poll_enabled;	/* protected by tx_lock */
+	atomic_t		tx_poll_runs;
 	u32			tx_pending_max;
 	u32			tx_queue_limited;
 	u32			tx_staged;
@@ -356,12 +358,13 @@ struct zx_eth_adapter {
 	u32			ppe_add_skip;	/* flows the hardware cannot take */
 	u32			ppe_add_fail;	/* no free entry, access timeout */
 	u32			ppe_add_hash_busy;
+	u32			ppe_add_hash_busy_idm;
 	u32			ppe_add_table_fail;
 	u32			ppe_add_program_fail;
 	/* upstream entries of Wi-Fi stations' flows, by tuple (RCU) */
 	DECLARE_HASHTABLE(ppe_up_ht, 8);
 	u32			ppe_up_count;
-	u32			ppe_idm_flows;	/* downstream flows given to the IDM */
+	u32			ppe_idm_flows;	/* successful downstream IDM installs */
 
 	/* Wi-Fi offload engine, NULL if not in use */
 	struct zx_idm		*idm;

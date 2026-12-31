@@ -613,7 +613,10 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
  */
 static void zx_tx_kick(struct zx_eth_adapter *adapter)
 {
-	if (!hrtimer_active(&adapter->tx_timer))
+	/* The callback may still be running after scheduling NAPI. It has
+	 * already been dequeued and will not rearm itself.
+	 */
+	if (adapter->tx_poll_enabled && !hrtimer_is_queued(&adapter->tx_timer))
 		hrtimer_start(&adapter->tx_timer, us_to_ktime(ZX_TX_POLL_US),
 			      HRTIMER_MODE_REL);
 }
@@ -988,6 +991,7 @@ static enum hrtimer_restart zx_eth_tx_timer(struct hrtimer *timer)
 	struct zx_eth_adapter *adapter =
 		container_of(timer, struct zx_eth_adapter, tx_timer);
 
+	atomic_inc(&adapter->tx_poll_runs);
 	napi_schedule(&adapter->napi);
 	return HRTIMER_NORESTART;
 }
@@ -1001,6 +1005,11 @@ static int zx_eth_open(struct net_device *netdev)
 
 	if (adapter->open_count == 0) {
 		napi_enable(&adapter->napi);
+		spin_lock_bh(&adapter->tx_lock);
+		adapter->tx_poll_enabled = true;
+		if (adapter->tx_pending)
+			zx_tx_kick(adapter);
+		spin_unlock_bh(&adapter->tx_lock);
 		writel(~ZX_TM_INT_RX, adapter->base + ZX_TM_INT_MASK);
 	}
 	adapter->open_count++;
@@ -1021,6 +1030,9 @@ static int zx_eth_stop(struct net_device *netdev)
 
 	if (adapter->open_count == 0) {
 		writel(~0, adapter->base + ZX_TM_INT_MASK);
+		spin_lock_bh(&adapter->tx_lock);
+		adapter->tx_poll_enabled = false;
+		spin_unlock_bh(&adapter->tx_lock);
 		hrtimer_cancel(&adapter->tx_timer);
 		napi_disable(&adapter->napi);
 		/* a last poll may have unmasked it again */
@@ -1266,6 +1278,7 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	seq_printf(s, "tx_queue_limit=%u tx_pending_max=%u tx_queue_limited=%u\n",
 		   READ_ONCE(zx_tx_queue_limit), READ_ONCE(adapter->tx_pending_max),
 		   READ_ONCE(adapter->tx_queue_limited));
+	seq_printf(s, "tx_poll_runs=%d\n", atomic_read(&adapter->tx_poll_runs));
 	seq_printf(s, "tx_staged=%u tx_readback=%u tx_readback_mismatch=%u\n",
 		   READ_ONCE(adapter->tx_staged), READ_ONCE(adapter->tx_readback),
 		   READ_ONCE(adapter->tx_readback_mismatch));
@@ -1279,6 +1292,7 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	seq_printf(s, "ppe_add_hash_busy=%u ppe_add_table_fail=%u ppe_add_program_fail=%u\n",
 		   READ_ONCE(adapter->ppe_add_hash_busy), READ_ONCE(adapter->ppe_add_table_fail),
 		   READ_ONCE(adapter->ppe_add_program_fail));
+	seq_printf(s, "ppe_add_hash_busy_idm=%u\n", READ_ONCE(adapter->ppe_add_hash_busy_idm));
 	seq_printf(s, "sw_members=%#x sw_fdb_deleted=%u\n",
 		   adapter->sw_members,
 		   adapter->sw_fdb_deleted);
@@ -1516,6 +1530,7 @@ static int zx_eth_probe(struct platform_device *pdev)
 
 	/* One NAPI context serves all ports */
 	netif_napi_add(adapter->ports[i], &adapter->napi, zx_eth_poll);
+	atomic_set(&adapter->tx_poll_runs, 0);
 	hrtimer_setup(&adapter->tx_timer, zx_eth_tx_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
