@@ -61,6 +61,7 @@
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <net/gro.h>
 #include <net/ip.h>
 #include <net/page_pool/helpers.h>
@@ -511,10 +512,11 @@ static unsigned int zx_idm_up_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 	if (skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
-	    skb->len > ETH_DATA_LEN || !pskb_may_pull(skb, sizeof(*iph) + 20))
+	    skb->len > ETH_DATA_LEN ||
+	    !pskb_may_pull(skb, sizeof(*iph) + sizeof(struct udphdr)))
 		return NF_ACCEPT;
 	iph = ip_hdr(skb);
-	if (iph->ihl != 5 || ip_is_fragment(iph) || iph->ttl <= 1 ||
+	if (iph->version != 4 || iph->ihl != 5 || ip_is_fragment(iph) || iph->ttl <= 1 ||
 	    (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP))
 		return NF_ACCEPT;
 	/* routed by us: addressed to the bridge (pkt_type is OTHERHOST here) */
@@ -522,11 +524,29 @@ static unsigned int zx_idm_up_hook(void *priv, struct sk_buff *skb,
 	if (!br || !ether_addr_equal(eth_hdr(skb)->h_dest, br->dev_addr))
 		return NF_ACCEPT;
 	if (iph->protocol == IPPROTO_TCP) {
-		const struct tcphdr *th = (const struct tcphdr *)(iph + 1);
+		const struct tcphdr *th;
 
+		if (!pskb_may_pull(skb, sizeof(*iph) + sizeof(*th)))
+			return NF_ACCEPT;
+		iph = ip_hdr(skb);
+		th = (const struct tcphdr *)(iph + 1);
 		if (tcp_flag_word(th) & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST))
 			return NF_ACCEPT;
 		if (ntohs(iph->tot_len) != sizeof(*iph) + th->doff * 4)
+			return NF_ACCEPT;
+	} else {
+		const struct udphdr *uh = (const struct udphdr *)(iph + 1);
+		unsigned int len = ntohs(uh->len);
+
+		if (len < sizeof(*uh) || sizeof(*iph) + len != ntohs(iph->tot_len) ||
+		    sizeof(*iph) + len > skb->len)
+			return NF_ACCEPT;
+		/* Short UDP frames were not always pulled by the old TCP-sized gate. */
+		if (len < sizeof(struct tcphdr) &&
+		    (ip_fast_csum(iph, iph->ihl) ||
+		     (uh->check && !skb_csum_unnecessary(skb) &&
+		      csum_tcpudp_magic(iph->saddr, iph->daddr, len, IPPROTO_UDP,
+				       skb_checksum(skb, sizeof(*iph), len, 0)))))
 			return NF_ACCEPT;
 	}
 	ports = (const __be16 *)(iph + 1);
