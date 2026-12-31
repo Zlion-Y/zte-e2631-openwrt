@@ -104,7 +104,7 @@ static bool zx_idm_up = true;
 module_param_named(idm_up, zx_idm_up, bool, 0644);
 MODULE_PARM_DESC(idm_up, "also offload their ACKs (and UDP) from the stations");
 
-static bool zx_idm_up_data;
+static bool zx_idm_up_data = true;
 module_param_named(idm_up_data, zx_idm_up_data, bool, 0644);
 MODULE_PARM_DESC(idm_up_data, "offload unmerged IPv4 TCP upload data from Wi-Fi stations");
 
