@@ -87,8 +87,11 @@
 #define ZX_TM_BUF_START		(ZX_TM_BASE + 0xf4)
 #define ZX_TM_BUF_END		(ZX_TM_BASE + 0xf8)
 #define ZX_TM_TAB_LIMIT		(ZX_TM_BASE + 0xfc)
+#define ZX_TM_TAB0_LIMIT	2048
 #define ZX_TM_INT_STATUS	(ZX_TM_BASE + 0x100)
 #define ZX_TM_INT_MASK		(ZX_TM_BASE + 0x104)	/* 1: masked */
+#define ZX_TM_TABLE_INIT0	(ZX_TM_BASE + 0x128)
+#define ZX_TM_TABLE_INIT1	(ZX_TM_BASE + 0x130)
 #define  ZX_TM_INT_RX		GENMASK_U32(1, 0)		/* frames for the CPU */
 
 /* Traffic manager tables, reached through an indirect access window */
@@ -128,9 +131,15 @@
 #define ZX_BMU_FREE_STATUS	(ZX_BMU_BASE + 0xdc)
 #define  ZX_BMU_FREE_SLOTS	GENMASK(8, 3)
 #define ZX_BMU_THRES1		(ZX_BMU_BASE + 0x48)
+#define  ZX_BMU_LIST_WRITE	GENMASK(31, 16)
+#define  ZX_BMU_LIST_READ	GENMASK(15, 0)
 #define ZX_BMU_THRES2		(ZX_BMU_BASE + 0x4c)
 #define ZX_BMU_LIMIT1		(ZX_BMU_BASE + 0x58)
 #define ZX_BMU_LIMIT2		(ZX_BMU_BASE + 0x5c)
+#define ZX_BMU_EXT_COUNT	(ZX_BMU_BASE + 0x80)
+#define ZX_BMU_EXT_COUNT2	(ZX_BMU_BASE + 0x84)
+#define ZX_BMU_LOCAL_COUNT2	(ZX_BMU_BASE + 0x8c)
+#define ZX_BMU_LOCAL_COUNT	(ZX_BMU_BASE + 0x88)
 
 /* DMA engine between the switch and the CPU */
 #define ZX_DMA_BASE		(ZX_TM_BASE + 0x10000)
@@ -245,6 +254,7 @@
 /* RX ring of queue q at ZX_RX_OFFSET + q * 16 KiB (1024 descriptors) */
 #define ZX_RX_QUEUE_STRIDE	0x4000
 #define ZX_RX_QUEUES		8
+#define ZX_DMA_TX_PTR		(ZX_DMA_BASE + 0x6c)
 #define ZX_DMA_TX_DONE		(ZX_DMA_BASE + 0x68)
 
 struct zx_eth_adapter;
@@ -383,6 +393,8 @@ struct zx_eth_adapter {
 	unsigned int		sw_fdb_count;
 	u8			sw_fdb_mac[ZX_SW_FDB_QUEUE][ETH_ALEN];
 	u32			sw_fdb_deleted;
+	bool			boot_rx;
+	u16			tx_gap_base;
 	struct notifier_block	sw_netdev_nb;
 	struct notifier_block	sw_switchdev_nb;
 	struct notifier_block	sw_switchdev_blocking_nb;

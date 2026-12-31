@@ -322,6 +322,36 @@ static int zx_tm_read0(struct zx_eth_adapter *adapter, u32 table, u32 index,
 	return 0;
 }
 
+static int zx_e2631_tm_init_tables(struct zx_eth_adapter *adapter)
+{
+	void __iomem *base = adapter->base;
+	u32 used, remaining;
+	int ret;
+
+	ret = zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE_USE, 0, &used);
+	if (ret)
+		return ret;
+	if (!(used & GENMASK(25, 0)) && !adapter->boot_rx)
+		return 0;
+
+	/* Remember the TFTP handoff for BMU setup after clearing the queue. */
+	adapter->boot_rx = true;
+
+	/* Stock E2631 initializes the TM tables before programming DMA
+	 * and the BMU. The global reset leaves CPU queue use behind.
+	 */
+	writel(0x00001fff, base + ZX_TM_TABLE_INIT0);
+	writel(0x001fffff, base + ZX_TM_TABLE_INIT1);
+	msleep(20);
+
+	ret = zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE_USE, 0, &remaining);
+	if (ret)
+		return ret;
+	dev_info(adapter->dev, "E2631 TM queue 0 before %08x after %08x\n",
+		 used, remaining);
+	return 0;
+}
+
 /* Queue, RED and scheduler tables.  The RED profiles use the vendor
  * pon_tm_red_init() value.
  *
@@ -334,11 +364,9 @@ static int zx_tm_read0(struct zx_eth_adapter *adapter, u32 table, u32 index,
  * driver drains the ring makes the DMA overwrite slots that were not read
  * yet, and those frames and their buffers are lost.
  *
- * The queue usage in table 1 survives the reset.  U-Boot receives a TFTP
- * download on CPU queue 0 and never returns the slots, so after a TFTP
- * boot the queue starts with up to 1024 frames counted that will never be
- * released, and a 1023 limit would drop every frame.  Raise the limit of
- * each CPU queue by what is left counted in it.
+ * U-Boot can leave CPU queue entries counted after the global reset.
+ * E2631 clears them during TM initialization. Account for any remaining
+ * entries when setting the live limit on each CPU queue.
  */
 static int zx_tm_init(struct zx_eth_adapter *adapter)
 {
@@ -447,6 +475,55 @@ static void zx_hw_reset(struct zx_eth_adapter *adapter)
 	writel(0, base + ZX_BMU_CTRL);
 }
 
+/* On the E2631 the free list cursors count entries. Leave a refill
+ * block at either end: exclude BP 0 and avoid an ambiguous full ring.
+ */
+#define ZX_BMU_BLOCK	16
+/* Stock E2631 uses three 32-entry blocks in the second list. */
+#define ZX_E2631_TAB1_COUNT	96
+#define ZX_BMU_CURSORS(n)	(FIELD_PREP(ZX_BMU_LIST_WRITE, (n) - ZX_BMU_BLOCK) | \
+				 FIELD_PREP(ZX_BMU_LIST_READ, ZX_BMU_BLOCK))
+
+/* The hardware counters at +0x6c survive GLB_RESET even though the new
+ * ring starts at slot zero. Only their difference since start is useful.
+ */
+static u16 zx_tx_gap(u32 ptr)
+{
+	return (u16)(ptr - (ptr >> 16));
+}
+
+static int zx_eth_start_dma(struct zx_eth_adapter *adapter)
+{
+	void __iomem *base = adapter->base;
+	u32 ext, local, tx;
+
+	zx_dma_enable(adapter, true);
+	if (!adapter->boot_rx)
+		return 0;
+
+	tx = readl(base + ZX_DMA_TX_PTR);
+	adapter->tx_gap_base = zx_tx_gap(tx);
+	ext = readl(base + ZX_BMU_EXT_COUNT);
+	local = readl(base + ZX_BMU_LOCAL_COUNT);
+	if (ext != ZX_TM_TAB0_LIMIT - 2 * ZX_BMU_BLOCK || local ||
+	    readl(base + ZX_BMU_THRES2) != ZX_E2631_TAB1_COUNT << 16 ||
+	    readl(base + ZX_BMU_LOCAL_COUNT2))
+		return -EIO;
+	/* DMA must be able to fetch from the new tables before the BMU
+	 * prefetches its first RX buffer.
+	 */
+	writel(ZX_BMU_CTRL_EN, base + ZX_BMU_CTRL);
+	if (readl_poll_timeout(base + ZX_BMU_LOCAL_COUNT, local,
+			       local && readl(base + ZX_BMU_LOCAL_COUNT2), 1, 1000))
+		return -ETIMEDOUT;
+	/* Before the first refill the empty and full cursors coincide.
+	 * One entry from each list is now held by the receive engine.
+	 */
+	return readl_poll_timeout(base + ZX_BMU_EXT_COUNT2, ext,
+				  ext + readl(base + ZX_BMU_LOCAL_COUNT2) ==
+				  ZX_E2631_TAB1_COUNT - 1, 1, 1000);
+}
+
 static int zx_hw_init(struct zx_eth_adapter *adapter)
 {
 	void __iomem *base = adapter->base;
@@ -454,6 +531,16 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	__be16 *tab;
 	u32 val;
 	int i, ret;
+
+	/* The BMU enable bit survives reset. With it set, releasing reset
+	 * prefetches from the old free list before DMA is ready. Stop the
+	 * boot loader's BMU first, while the old ring is still installed.
+	 */
+	if (of_machine_is_compatible("zte,zxhn-e2631") &&
+	    readl(base + ZX_DMA_TX_RING)) {
+		writel(0, base + ZX_BMU_CTRL);
+		readl(base + ZX_BMU_CTRL);
+	}
 
 	/* 0. Reset, interrupts off until a port is opened */
 	zx_hw_reset(adapter);
@@ -476,6 +563,12 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 		tab[i] = cpu_to_be16(i);
 
 	dma_wmb();
+	if (of_machine_is_compatible("zte,zxhn-e2631")) {
+		ret = zx_e2631_tm_init_tables(adapter);
+		if (ret)
+			return dev_err_probe(adapter->dev, ret,
+					     "TM handoff setup timed out\n");
+	}
 	ret = zx_tm_init(adapter);
 	if (ret)
 		return dev_err_probe(adapter->dev, ret, "TM table setup timed out\n");
@@ -483,7 +576,7 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	/* 3. Traffic Manager buffer pool */
 	writel((u32)adapter->tab0_dma, base + ZX_TM_TAB0_ADDR);
 	writel((u32)adapter->tab1_dma, base + ZX_TM_TAB1_ADDR);
-	writel(0x08000800, base + ZX_TM_TAB_LIMIT);
+	writel(0x08000000 | ZX_TM_TAB0_LIMIT, base + ZX_TM_TAB_LIMIT);
 	writel((u32)adapter->buf_pool_dma, base + ZX_TM_BUF_START);
 	writel((u32)adapter->buf_pool_dma + ZX_BUF_POOL_SIZE, base + ZX_TM_BUF_END);
 	writel((u32)adapter->rx_ring_dma, base + ZX_TM_BUF_F0);
@@ -514,11 +607,17 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	 * runs on its ~64-entry internal cache only.  4096 works.
 	 */
 	writel(ZX_NUM_BUFFERS / 32 - 1, base + ZX_BMU_LIMIT1);
-	writel(15,         base + ZX_BMU_LIMIT2);
-	writel(ZX_NUM_BUFFERS << 16, base + ZX_BMU_THRES1);
-	writel(0x2000000,  base + ZX_BMU_THRES2);
+	writel(adapter->boot_rx ? ZX_E2631_TAB1_COUNT / 32 - 1 : 15, base + ZX_BMU_LIMIT2);
+	if (adapter->boot_rx) {
+		writel(ZX_BMU_CURSORS(ZX_TM_TAB0_LIMIT), base + ZX_BMU_THRES1);
+		writel(ZX_E2631_TAB1_COUNT << 16, base + ZX_BMU_THRES2);
+	} else {
+		writel(ZX_NUM_BUFFERS << 16, base + ZX_BMU_THRES1);
+		writel(0x02000000, base + ZX_BMU_THRES2);
+	}
 	writel(0,          base + ZX_BMU_BUF_ALLOC);
-	writel(ZX_BMU_CTRL_EN, base + ZX_BMU_CTRL);
+	if (!adapter->boot_rx)
+		writel(ZX_BMU_CTRL_EN, base + ZX_BMU_CTRL);
 
 	writel(17, base + 0x3a00e0);
 
@@ -539,6 +638,7 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	adapter->tx_complete_cnt = 0;
 	adapter->tx_done_excess = 0;
 	adapter->bmu_free_slots = 0;
+	adapter->bmu_alloc_pending = false;
 
 	writel((u32)adapter->buf_pool_dma + ZX_AREA50_OFFSET, base + ZX_DMA_AREA50);
 	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
@@ -1275,6 +1375,13 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		   adapter->tx_cur_idx, adapter->tx_complete_cnt,
 		   adapter->tx_pending, adapter->tx_done_excess,
 		   adapter->rx_resync_cnt);
+	if (adapter->boot_rx) {
+		u32 ptr = readl(adapter->base + ZX_DMA_TX_PTR);
+
+		seq_printf(s, "tx_gap_base=%u tx_hw_gap=%u\n",
+			   adapter->tx_gap_base,
+			   (u16)(zx_tx_gap(ptr) - adapter->tx_gap_base));
+	}
 	seq_printf(s, "tx_queue_limit=%u tx_pending_max=%u tx_queue_limited=%u\n",
 		   READ_ONCE(zx_tx_queue_limit), READ_ONCE(adapter->tx_pending_max),
 		   READ_ONCE(adapter->tx_queue_limited));
@@ -1300,12 +1407,18 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		   adapter->bmu_alloc_fail, adapter->bmu_alloc_late,
 		   adapter->bmu_free_fail, adapter->bmu_free_slots);
 
-	for (i = 0; i < 0x100; i += 4)
+	for (i = 0; i < 0x100; i += 4) {
+		/* A read consumes the allocation result, even if TX has not
+		 * collected it yet. Only zx_bmu_alloc_bp() may read it.
+		 */
+		if (ZX_BMU_BASE + i == ZX_BMU_BUF_ID)
+			continue;
 		seq_printf(s, "bmu+%03x=%08x\n", i,
 			   readl(adapter->base + ZX_BMU_BASE + i));
+	}
 	/* Reading 0x68 (TX done) would clear the count of sent frames */
 	for (i = 0; i < 0x120; i += 4) {
-		if (i == 0x68)
+		if (ZX_DMA_BASE + i == ZX_DMA_TX_DONE)
 			continue;
 		seq_printf(s, "dma+%03x=%08x\n", i,
 			   readl(adapter->base + ZX_DMA_BASE + i));
@@ -1541,7 +1654,11 @@ static int zx_eth_probe(struct platform_device *pdev)
 		goto err_napi;
 
 	/* Start DMA only after every port, NAPI and the interrupt are ready. */
-	zx_dma_enable(adapter, true);
+	ret = zx_eth_start_dma(adapter);
+	if (ret) {
+		dev_err(dev, "BMU handoff failed: %d\n", ret);
+		goto err_irq;
+	}
 
 	for (i = 0; i < ZX_NUM_PORTS; i++) {
 		if (!adapter->ports[i])
