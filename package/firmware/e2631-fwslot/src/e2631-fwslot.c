@@ -72,7 +72,6 @@
 #define H_NEW		0x1f8
 #define H_CRC2		0x1fc	/* CRC32 over [0x00:0x1fc] - covers the serial */
 
-#define PRODUCT		"ZXHN E2631 V1.0.0"
 #define ZWRT_SLOT_VERSION "OpenWrt ZWRT"
 
 /* The two firmware slots, by absolute offset in the whole flash. */
@@ -1042,12 +1041,27 @@ static void slot_state_read(int s, struct slot_state *st)
 	close(m.fd);
 }
 
+static bool slot_product_supported(const uint8_t *hdr)
+{
+	static const char *const products[] = {
+		"ZXHN E1630 V1.0.0",
+		"ZXHN E2631 V1.0.0",
+		"ZXHN E2633 V1.0.0",
+		"ZXHN E2638 V1.0.0",
+	};
+
+	for (size_t i = 0; i < sizeof(products) / sizeof(products[0]); i++)
+		if (!memcmp(hdr + H_PRODUCT, products[i], strlen(products[i])))
+			return true;
+	return false;
+}
+
 static const char *upgrade_guard(const struct slot_state *other)
 {
 	if (!other->known)
 		return "cannot read the factory fallback slot";
 	if (other->identity != ID_VENDOR || other->layout != SLOT_LAYOUT_VENDOR ||
-	    memcmp(other->hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1))
+	    !slot_product_supported(other->hdr))
 		return "the other slot does not contain a factory system";
 	if (!other->intact)
 		return "the factory fallback slot failed integrity verification";
@@ -1182,11 +1196,11 @@ static int cmd_native(const char *path, bool check)
 	slot_state_read(running, &current);
 	slot_state_read(running ^ 1, &fallback);
 	if (!current.intact || current.layout != SLOT_LAYOUT_VAR ||
-	    memcmp(current.hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1) ||
+	    !slot_product_supported(current.hdr) ||
 	    rd32(current.hdr, H_SLOT_START) != slot_start[running] ||
 	    rd32(current.hdr, H_SLOT0) != slot_start[0] ||
 	    rd32(current.hdr, H_SLOT1) != slot_start[1])
-		die("native upgrade requires an intact running E2631 variable-slot image");
+		die("native upgrade requires an intact running ZWRT variable-slot image for a supported product");
 	why = upgrade_guard(&fallback);
 	if (why)
 		die(why);

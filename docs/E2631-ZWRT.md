@@ -96,6 +96,27 @@ m 为独立 APK，n 为取消选择。本地向 scripts/configure-firmware.py
 预检，随后用 `sysupgrade -n` 原地升级。首装槽可以保留原厂版号，
 新版按运行槽布局标识和完整载荷识别，直接接受后续同布局版本。
 
+## 128 MiB NAND
+
+同一个镜像按 SoC 的 `bootsel` 选择 SPI-NAND 或 Denali 并行 NAND。
+两条路径共用 A/B 与 userdata 分区，主线 Linux MTD 负责芯片识别、
+读写和坏块扫描。板级驱动按原厂的控制器及 OOB 用法适配。
+
+SPI-NAND 对照 8B8 的 29 个 128 MiB 条目。海扬 `c9:51` 和 FORESEE
+`cd:a1` 使用原厂的带地址 READ ID、片内 ECC 状态判定和 64 B 可见
+OOB。`cd:a1` 的片内 ECC 通过 `0x90` 的 bit 4 开关。两颗只向 MTD
+公开原厂实际标为可用的 OOB 区间。
+
+并行 NAND 使用 Denali 主机 BCH 4 bit/512 B，保留 2 B 坏块标记。
+8B8 原厂内核也以这些值初始化当前核查的 128 MiB 相关条目。内核按
+ONFI、JEDEC 和扩展 ID 识别，以 128 MiB、x8、2 KiB 页、64 B OOB
+及 128 KiB 擦除块为挂载条件。Winbond W29N01GV、Zentel A5U1GA31ATS、
+Fidelix FMND1GXXX3D 和 FORESEE FSNS8A001G 同时检查首、次页坏块标记。
+
+型号进入驱动表后，分别用同一块板确认冷启动、ECC 及 OOB 读回、坏块
+位置、A/B 回退和 userdata 持久性。并行 NAND 与两个新增 SPI 料号的
+刷机和回退验收仍待实机复测。
+
 ## 验收
 
 构建同时产出 initramfs.uImage 和 squashfs-sysupgrade.tar。

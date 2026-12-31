@@ -230,6 +230,32 @@ static void run_case(const char *label, const unsigned int *bad, size_t bad_coun
 	printf("PASS: %s\n", label);
 }
 
+static void test_fallback_products(void)
+{
+	static const char *const supported[] = {
+		"ZXHN E1630 V1.0.0", "ZXHN E2631 V1.0.0",
+		"ZXHN E2633 V1.0.0", "ZXHN E2638 V1.0.0",
+	};
+	struct slot_state fallback = {
+		.known = true, .identity = ID_VENDOR, .intact = true,
+		.layout = SLOT_LAYOUT_VENDOR,
+	};
+
+	for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
+		memcpy(fallback.hdr + H_PRODUCT, supported[i], strlen(supported[i]));
+		assert(!upgrade_guard(&fallback));
+	}
+	fallback.intact = false;
+	assert(upgrade_guard(&fallback));
+	fallback.intact = true;
+	fallback.layout = SLOT_LAYOUT_VAR;
+	assert(upgrade_guard(&fallback));
+	fallback.layout = SLOT_LAYOUT_VENDOR;
+	memcpy(fallback.hdr + H_PRODUCT, "ZXHN E2637 V1.0.0", sizeof("ZXHN E2637 V1.0.0"));
+	assert(upgrade_guard(&fallback));
+	puts("PASS: four factory fallback identities require the vendor layout and intact payload");
+}
+
 int main(void)
 {
 	const unsigned int middle[] = { E2631_SLOT_ROOTFS + BLOCK };
@@ -243,6 +269,7 @@ int main(void)
 		    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	assert(nand != MAP_FAILED);
 	crc_init();
+	test_fallback_products();
 	assert(E2631_SLOT26_BODY_BLOCKS == 207 && E2631_SLOT26_BAD_BLOCKS == 16);
 	for (unsigned int i = 0; i <= E2631_SLOT26_BAD_BLOCKS; i++)
 		tail_bad[i] = E2631_SLOT26_BODY + i * BLOCK;

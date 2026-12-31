@@ -119,8 +119,8 @@ static int zx_sp_header_valid(const uint8_t *hdr)
 	return zx_sp_crc32(hdr, ZX_SP_CRC_COVER) == zx_sp_rd32(hdr, ZX_SP_CRC_OFS);
 }
 
-/* The display version is not a layout selector. The caller also verifies
- * that the kernel and rootfs at the declared offsets have standard magic.
+/* Identify the expanded layout by its on-flash geometry. The caller also
+ * verifies that the kernel and rootfs at the declared offsets have standard magic.
  */
 static inline int zx_sp_expanded_header_valid(const uint8_t *hdr,
 					      uint32_t base, uint32_t offset,
@@ -132,7 +132,6 @@ static inline int zx_sp_expanded_header_valid(const uint8_t *hdr,
 
 	return fs_delta > boot_marker && offset > fs_delta &&
 	       zx_sp_header_valid(hdr) &&
-	       !memcmp(hdr + 0x6c, "ZXHN E2631 V1.0.0", sizeof("ZXHN E2631 V1.0.0") - 1) &&
 	       !zx_sp_rd32(hdr, 0x8c) &&
 	       zx_sp_rd32(hdr, 0x30) == offset &&
 	       zx_sp_rd32(hdr, 0x1f0) == base &&

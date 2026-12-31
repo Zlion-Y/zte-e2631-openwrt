@@ -1,0 +1,49 @@
+Subject: [PATCH] mtd: rawnand: check E2631 parallel NAND second-page markers
+
+The W29N01GV, A5U1GA31ATS, FMND1GXXX3D and FSNS8A001G can store
+factory bad-block markers in the first or second page. Their raw NAND
+manufacturer entries do not set the marker page flags, so the default
+scan only checks page zero. A missed block can shift every later block
+in a slot's good-block map.
+
+Enable both marker pages for the four IDs on the E2631 Denali path.
+The existing raw NAND scan reads the spare area's marker byte.
+
+--- a/drivers/mtd/nand/raw/denali.c
++++ b/drivers/mtd/nand/raw/denali.c
+@@ -1017,6 +1017,24 @@ static int denali_multidev_fixup(struct nand_chip *chip)
+ 	return 0;
+ }
+ 
++static bool denali_e2631_second_page_bbm(const struct nand_chip *chip)
++{
++	static const u8 ids[][4] = {
++		{ 0xef, 0xf1, 0x80, 0x95 }, /* Winbond W29N01GV */
++		{ 0x92, 0xf1, 0x80, 0x95 }, /* Zentel A5U1GA31ATS */
++		{ 0xf8, 0xf1, 0x80, 0x95 }, /* Fidelix FMND1GXXX3D */
++		{ 0xcd, 0xf1, 0x00, 0x95 }, /* FORESEE FSNS8A001G */
++	};
++	unsigned int i;
++
++	if (chip->id.len < sizeof(ids[0]))
++		return false;
++	for (i = 0; i < ARRAY_SIZE(ids); i++)
++		if (!memcmp(chip->id.data, ids[i], sizeof(ids[i])))
++			return true;
++	return false;
++}
++
+ static int denali_attach_chip(struct nand_chip *chip)
+ {
+ 	struct denali_controller *denali = to_denali_controller(chip);
+@@ -1030,6 +1048,10 @@ static int denali_attach_chip(struct nand_chip *chip)
+ 		return dev_err_probe(denali->dev, -EOPNOTSUPP,
+ 				     "expected 128 MiB x8 NAND with 2 KiB pages and 64-byte OOB\n");
+ 
++	if (denali->caps & DENALI_CAP_E2631 &&
++	    denali_e2631_second_page_bbm(chip))
++		chip->options |= NAND_BBM_FIRSTPAGE | NAND_BBM_SECONDPAGE;
++
+ 	ret = nand_ecc_choose_conf(chip, denali->ecc_caps,
+ 				   mtd->oobsize - denali->oob_skip_bytes);
+ 	if (ret) {
