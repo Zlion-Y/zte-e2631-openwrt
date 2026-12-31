@@ -30,6 +30,7 @@
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/of_reserved_mem.h>
@@ -40,6 +41,21 @@
 #include <linux/vmalloc.h>
 
 #include "zx279128s-eth.h"
+
+/* Bound the DMA submission burst when comparing packet integrity. */
+static unsigned int zx_tx_queue_limit = ZX_TX_QUEUE_LIMIT;
+
+static int zx_tx_queue_limit_set(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 1, ZX_TX_QUEUE_LIMIT);
+}
+
+static const struct kernel_param_ops zx_tx_queue_limit_ops = {
+	.set = zx_tx_queue_limit_set,
+	.get = param_get_uint,
+};
+module_param_cb(tx_queue_limit, &zx_tx_queue_limit_ops, &zx_tx_queue_limit, 0644);
+MODULE_PARM_DESC(tx_queue_limit, "maximum number of outstanding GMAC TX descriptors");
 
 /* ---- BMU helpers --------------------------------------------------- */
 
@@ -503,6 +519,8 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 		adapter->rx_synced[i] = false;
 	}
 	adapter->tx_pending = 0;
+	adapter->tx_pending_max = 0;
+	adapter->tx_queue_limited = 0;
 	adapter->tx_complete_cnt = 0;
 	adapter->tx_done_excess = 0;
 	adapter->bmu_free_slots = 0;
@@ -594,7 +612,7 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 		adapter->tx_done_excess += done - adapter->tx_pending;
 	adapter->tx_complete_cnt += n;
 	adapter->tx_pending -= n;
-	if (adapter->tx_pending < ZX_TX_QUEUE_LIMIT) {
+	if (adapter->tx_pending < READ_ONCE(zx_tx_queue_limit)) {
 		int p;
 
 		for (p = 0; p < ZX_NUM_PORTS; p++)
@@ -611,6 +629,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	struct zx_eth_adapter *adapter = priv->adapter;
 	void __iomem *base = adapter->base;
 	unsigned int len = skb->len;
+	unsigned int limit;
 	__le32 *desc;
 	u32 tx_idx;
 	u8 *buf_ptr;
@@ -624,12 +643,14 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 
 	spin_lock_bh(&adapter->tx_lock);
 	zx_tx_reclaim(adapter);
+	limit = READ_ONCE(zx_tx_queue_limit);
 	/*
 	 * The ports share the ring.  The queues are stopped as soon as it is
 	 * full, but another port's transmit may already be waiting for the
 	 * lock: give its frame back to the stack.
 	 */
-	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT) {
+	if (adapter->tx_pending >= limit) {
+		adapter->tx_queue_limited++;
 		netif_stop_queue(netdev);
 		zx_tx_kick(adapter);
 		spin_unlock_bh(&adapter->tx_lock);
@@ -678,9 +699,11 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 
 	adapter->tx_cur_idx++;
 	adapter->tx_pending++;
-	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT) {
+	adapter->tx_pending_max = max(adapter->tx_pending, adapter->tx_pending_max);
+	if (adapter->tx_pending >= limit) {
 		int p;
 
+		adapter->tx_queue_limited++;
 		for (p = 0; p < ZX_NUM_PORTS; p++)
 			if (adapter->ports[p])
 				netif_stop_queue(adapter->ports[p]);
@@ -917,7 +940,7 @@ static int zx_eth_poll(struct napi_struct *napi, int budget)
 
 	spin_lock_bh(&adapter->tx_lock);
 	zx_tx_reclaim(adapter);
-	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT)
+	if (adapter->tx_pending >= READ_ONCE(zx_tx_queue_limit))
 		zx_tx_kick(adapter);
 	spin_unlock_bh(&adapter->tx_lock);
 	work_done = budget ? zx_eth_rx(adapter, budget) : 0;
@@ -1208,6 +1231,9 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		   adapter->tx_cur_idx, adapter->tx_complete_cnt,
 		   adapter->tx_pending, adapter->tx_done_excess,
 		   adapter->rx_resync_cnt);
+	seq_printf(s, "tx_queue_limit=%u tx_pending_max=%u tx_queue_limited=%u\n",
+		   READ_ONCE(zx_tx_queue_limit), READ_ONCE(adapter->tx_pending_max),
+		   READ_ONCE(adapter->tx_queue_limited));
 	seq_printf(s, "rx_alias=%u rx_nobuf=%u rx_rel_fail=%u rx_bad=%u\n",
 		   adapter->rx_alias_cnt, adapter->rx_nobuf_cnt,
 		   adapter->rx_rel_fail, adapter->rx_bad_cnt);
