@@ -400,6 +400,7 @@ void zx_idm_stop(struct zx_eth_adapter *adapter);
 void zx_idm_debugfs_init(struct zx_eth_adapter *adapter, struct dentry *dir);
 int zx_idm_flow_port(struct zx_eth_adapter *adapter, struct net_device *dev);
 bool zx_idm_up_ok(struct zx_eth_adapter *adapter, struct net_device *dev);
+bool zx_idm_rx_pre_gro(struct napi_struct *napi, struct sk_buff *skb);
 
 /* zx279128s-switch.c */
 void zx_sw_init(struct zx_eth_adapter *adapter);

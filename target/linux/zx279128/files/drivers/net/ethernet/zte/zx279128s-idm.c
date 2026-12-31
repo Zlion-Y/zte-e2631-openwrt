@@ -17,7 +17,8 @@
  *  - upstream: the PPE takes frames from the IDM's TX ring as if they had
  *    been received on port 6, so the pure TCP ACKs (and UDP) of offloaded
  *    flows that arrive from a station are put on that ring from an ingress
- *    hook on the Wi-Fi netdevs, ahead of the bridge.
+ *    hook on the Wi-Fi netdevs, ahead of the bridge. With idm_up_data, mt76
+ *    also queues eligible unmerged TCP data segments to the same hook.
  *
  * Register layout and init sequence from the stock plat-zxylzb_9128S.ko
  * (pon_npp_idm_init, idm_net_poll, idm_net_tx), which is not stripped:
@@ -43,6 +44,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/if_bridge.h>
+#include <linux/if_vlan.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ip.h>
@@ -59,6 +61,7 @@
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/tcp.h>
+#include <net/gro.h>
 #include <net/ip.h>
 #include <net/page_pool/helpers.h>
 #include "zx279128s-eth.h"
@@ -99,6 +102,10 @@ MODULE_PARM_DESC(idm, "offload flows to Wi-Fi stations through the IDM");
 static bool zx_idm_up = true;
 module_param_named(idm_up, zx_idm_up, bool, 0644);
 MODULE_PARM_DESC(idm_up, "also offload their ACKs (and UDP) from the stations");
+
+static bool zx_idm_up_data;
+module_param_named(idm_up_data, zx_idm_up_data, bool, 0644);
+MODULE_PARM_DESC(idm_up_data, "offload unmerged IPv4 TCP upload data from Wi-Fi stations");
 
 static bool zx_idm_rx_page_pool;
 module_param_named(idm_rx_page_pool, zx_idm_rx_page_pool, bool, 0644);
@@ -158,9 +165,16 @@ struct zx_idm {
 	u64	rx, rx_bytes, rx_bad_len, rx_nomem, rx_nobr;
 	u32	rx_pool_packets, rx_pool_fallback;
 	u64	tx, tx_done, tx_full, tx_err, up_diverted;
+	u64	up_fast, up_fast_bytes;
+	atomic64_t up_gro_bypass, up_fallback;
 	u64	irqs, irqs_last, storms;
 	u32	polls, empty_polls, budget_polls;
 };
+
+#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+/* There is one PPE/IDM engine on the E2631. */
+static struct zx_idm __rcu *zx_idm_fast;
+#endif
 
 static inline u32 zx_idm_rr(struct zx_idm *idm, u32 reg)
 {
@@ -361,27 +375,25 @@ static void zx_idm_tx_reclaim(struct zx_idm *idm)
 	spin_unlock_irqrestore(&idm->tx_lock, flags);
 }
 
-/* consumes the skb: an Ethernet frame, skb->data at the MAC header */
-static int zx_idm_xmit(struct zx_idm *idm, struct sk_buff *skb)
+/* On success the ring owns the skb. On error it remains with the caller. */
+static int zx_idm_tx_queue(struct zx_idm *idm, struct sk_buff *skb, bool data)
 {
 	unsigned long flags;
 	unsigned int i;
 	dma_addr_t dma;
 
-	if (skb_linearize(skb) || skb->len > ZX_IDM_BUF_SZ)
-		goto drop;
-	if (skb_put_padto(skb, ETH_ZLEN))
-		return -ENOMEM;
 	dma = dma_map_single(idm->dev, skb->data, skb->len, DMA_TO_DEVICE);
 	if (dma_mapping_error(idm->dev, dma))
-		goto drop;
+		return -EIO;
 
 	spin_lock_irqsave(&idm->tx_lock, flags);
-	if (idm->tx_inflight >= ZX_IDM_TX_N - 1) {
-		idm->tx_full++;
+	/* Leave room for ACKs and UDP when TCP upload traffic backs up. */
+	if (idm->tx_inflight >= (data ? ZX_IDM_TX_N / 2 : ZX_IDM_TX_N - 1)) {
+		if (!data)
+			idm->tx_full++;
 		spin_unlock_irqrestore(&idm->tx_lock, flags);
 		dma_unmap_single(idm->dev, dma, skb->len, DMA_TO_DEVICE);
-		goto drop;
+		return -ENOSPC;
 	}
 	i = idm->tx_head;
 	idm->txskb[i] = skb;
@@ -392,22 +404,92 @@ static int zx_idm_xmit(struct zx_idm *idm, struct sk_buff *skb)
 	idm->tx_head = (i + 1) % ZX_IDM_TX_N;
 	idm->tx_inflight++;
 	idm->tx++;
+	if (data) {
+		idm->up_fast++;
+		idm->up_fast_bytes += skb->len;
+	}
 	zx_idm_kick(idm, ZX_IDM_TX, 1 << 16);
 	spin_unlock_irqrestore(&idm->tx_lock, flags);
 	return 0;
-
-drop:
-	dev_kfree_skb_any(skb);
-	return -EINVAL;
 }
+
+/* Consumes the skb, including on error, for the existing ACK/UDP path. */
+static int zx_idm_xmit(struct zx_idm *idm, struct sk_buff *skb)
+{
+	int ret = -EINVAL;
+
+	if (!skb_linearize(skb) && skb->len <= ZX_IDM_BUF_SZ) {
+		if (skb_put_padto(skb, ETH_ZLEN))
+			return -ENOMEM;
+		ret = zx_idm_tx_queue(idm, skb, false);
+		if (!ret)
+			return 0;
+	}
+	dev_kfree_skb_any(skb);
+	return ret;
+}
+
+/* Both callers hold RCU. This predicate must leave the RX skb untouched. */
+static bool zx_idm_up_data_flow(struct zx_idm *idm, const struct sk_buff *skb)
+{
+	const struct iphdr *iph = (const struct iphdr *)skb->data;
+	const struct tcphdr *th = (const struct tcphdr *)(iph + 1);
+	struct net_device *br;
+
+	if (!READ_ONCE(idm->adapter->ppe_up_count) || READ_ONCE(idm->stopped) ||
+	    !skb->dev || !skb->dev->ieee80211_ptr ||
+	    skb->protocol != htons(ETH_P_IP) || skb_vlan_tag_present(skb) ||
+	    skb_is_nonlinear(skb) || skb_is_gso(skb) || skb->encapsulation ||
+	    skb->ip_summed != CHECKSUM_UNNECESSARY || skb->csum_level ||
+	    skb->len <= sizeof(*iph) + sizeof(*th) || skb->len > ETH_DATA_LEN ||
+	    skb->len + ETH_HLEN < ETH_ZLEN || !skb_mac_header_was_set(skb) ||
+	    skb->data != skb_mac_header(skb) + ETH_HLEN)
+		return false;
+	if (iph->version != 4 || iph->ihl != 5 || iph->protocol != IPPROTO_TCP ||
+	    iph->ttl <= 1 || ip_is_fragment(iph) || ntohs(iph->tot_len) != skb->len ||
+	    th->doff < 5 || skb->len <= sizeof(*iph) + th->doff * 4 ||
+	    !(tcp_flag_word(th) & TCP_FLAG_ACK) ||
+	    (tcp_flag_word(th) & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST)) ||
+	    ip_fast_csum((const u8 *)iph, 5))
+		return false;
+	br = rcu_dereference(idm->br);
+	if (!br || br_vlan_enabled(br) || netdev_master_upper_dev_get_rcu(skb->dev) != br ||
+	    !ether_addr_equal(eth_hdr(skb)->h_dest, br->dev_addr))
+		return false;
+	return zx_ppe_up_lookup(idm->adapter, IPPROTO_TCP, iph->saddr, iph->daddr,
+				th->source, th->dest);
+}
+
+#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+bool zx_idm_rx_pre_gro(struct napi_struct *napi, struct sk_buff *skb)
+{
+	struct zx_idm *idm;
+	bool bypass = false;
+
+	if (!READ_ONCE(zx_idm_up_data) || !READ_ONCE(zx_idm_up))
+		return false;
+	rcu_read_lock();
+	idm = rcu_dereference(zx_idm_fast);
+	if (idm && zx_idm_up_data_flow(idm, skb)) {
+		atomic64_inc(&idm->up_gro_bypass);
+		bypass = true;
+	}
+	rcu_read_unlock();
+	if (bypass) {
+		/* Queue behind pending GRO frames, still through tc/netfilter. */
+		gro_flush(&napi->gro, false);
+		gro_normal_one(&napi->gro, skb, 1);
+	}
+	return bypass;
+}
+EXPORT_SYMBOL_GPL(zx_idm_rx_pre_gro);
+#endif
 
 /*
  * NF_NETDEV_INGRESS on the Wi-Fi netdevs, before the bridge: frames of a
  * flow the PPE has an upstream entry for go to the IDM TX ring instead.
- * Only pure TCP ACKs: GRO already ran, so data segments of uploads arrive
- * merged, far beyond the IDM's 2 KiB buffers, and sending part of a flow one
- * way and the rest the other reorders it.  Connection setup and teardown,
- * expiring TTLs, fragments and IP options stay with the CPU.
+ * With idm_up_data, only verified, unmerged TCP data can use the new path.
+ * A full data budget or a DMA mapping failure leaves the packet with the CPU.
  */
 static unsigned int zx_idm_up_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
@@ -418,8 +500,17 @@ static unsigned int zx_idm_up_hook(void *priv, struct sk_buff *skb,
 	const __be16 *ports;
 	struct net_device *br;
 
-	if (!READ_ONCE(adapter->ppe_up_count) || !READ_ONCE(zx_idm_up) ||
-	    skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
+	if (!READ_ONCE(adapter->ppe_up_count) || !READ_ONCE(zx_idm_up))
+		return NF_ACCEPT;
+	if (READ_ONCE(zx_idm_up_data) && zx_idm_up_data_flow(idm, skb)) {
+		__skb_push(skb, ETH_HLEN);
+		if (!zx_idm_tx_queue(idm, skb, true))
+			return NF_STOLEN;
+		__skb_pull(skb, ETH_HLEN);
+		atomic64_inc(&idm->up_fallback);
+		return NF_ACCEPT;
+	}
+	if (skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
 	    skb->len > ETH_DATA_LEN || !pskb_may_pull(skb, sizeof(*iph) + 20))
 		return NF_ACCEPT;
 	iph = ip_hdr(skb);
@@ -612,6 +703,8 @@ static int zx_idm_show(struct seq_file *s, void *data)
 	struct zx_eth_adapter *adapter = dev_get_drvdata(s->private);
 	struct zx_idm *idm = adapter->idm;
 	struct net_device *br;
+	unsigned long flags;
+	u64 up_fast, up_fast_bytes;
 
 	seq_printf(s, "ctrl=%08x depths=%08x irq_status=%08x irq_mask=%08x tx_done=%08x rx_state=%08x %s\n",
 		   zx_idm_rr(idm, ZX_IDM_CTRL), zx_idm_rr(idm, ZX_IDM_DEPTHS),
@@ -631,6 +724,13 @@ static int zx_idm_show(struct seq_file *s, void *data)
 	seq_printf(s, "tx=%llu tx_done=%llu tx_full=%llu tx_err=%llu inflight=%u up_diverted=%llu\n",
 		   idm->tx, idm->tx_done, idm->tx_full, idm->tx_err, idm->tx_inflight,
 		   idm->up_diverted);
+	spin_lock_irqsave(&idm->tx_lock, flags);
+	up_fast = idm->up_fast;
+	up_fast_bytes = idm->up_fast_bytes;
+	spin_unlock_irqrestore(&idm->tx_lock, flags);
+	seq_printf(s, "up_data=%u up_gro_bypass=%lld up_fast=%llu up_fast_bytes=%llu up_fallback=%lld\n",
+		   READ_ONCE(zx_idm_up_data), atomic64_read(&idm->up_gro_bypass),
+		   up_fast, up_fast_bytes, atomic64_read(&idm->up_fallback));
 	seq_printf(s, "irqs=%llu (linux irq %d) storms=%llu napi_thread=%s cpu %d\n",
 		   idm->irqs, idm->irq, idm->storms,
 		   idm->napi.thread ? idm->napi.thread->comm : "-",
@@ -792,10 +892,15 @@ int zx_idm_init(struct zx_eth_adapter *adapter)
 
 	/* replays NETDEV_REGISTER for the netdevs that exist already */
 	idm->nb.notifier_call = zx_idm_netdev_event;
-	if (register_netdevice_notifier(&idm->nb))
+	ret = register_netdevice_notifier(&idm->nb);
+	if (ret)
 		dev_warn(dev, "IDM: no netdev notifier, upstream stays on the CPU\n");
 
 	adapter->idm = idm;
+#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+	if (!ret)
+		rcu_assign_pointer(zx_idm_fast, idm);
+#endif
 	dev_info(dev, "IDM: up, %s, ring %pad\n", idm->use_irq ? "interrupt" : "polling",
 		 &idm->rxr_dma);
 	return 0;
@@ -813,6 +918,12 @@ void zx_idm_stop(struct zx_eth_adapter *adapter)
 	if (!idm)
 		return;
 	WRITE_ONCE(idm->stopped, true);
+#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+	if (rcu_access_pointer(zx_idm_fast) == idm) {
+		RCU_INIT_POINTER(zx_idm_fast, NULL);
+		synchronize_net();
+	}
+#endif
 	hrtimer_cancel(&idm->timer);
 	zx_idm_wr(idm, ZX_IDM_IRQ_MASK, ZX_IDM_IRQ_ALL);
 	if (idm->use_irq)
