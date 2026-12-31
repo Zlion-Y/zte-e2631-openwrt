@@ -577,8 +577,10 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	zx_ppe_slots(&t, slot);
 	if (!test_bit(slot[0], adapter->ppe_hash_used))
 		slot[1] = slot[0];
-	else if (test_bit(slot[1], adapter->ppe_hash_used))
+	else if (test_bit(slot[1], adapter->ppe_hash_used)) {
+		adapter->ppe_add_hash_busy++;
 		return -EBUSY;
+	}
 
 	e = kzalloc_obj(*e);
 	if (!e)
@@ -587,16 +589,19 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	subnet = zx_ppe_subnet_get(adapter, eth.h_source, rw.sip ? new_saddr : 0, sid);
 	if (subnet < 0) {
 		ret = subnet;
+		adapter->ppe_add_table_fail++;
 		goto err_free;
 	}
 	flow = zx_ppe_alloc(adapter->ppe_flow_used, ZX_PPE_FLOWS, 1);
 	if (flow < 0) {
 		ret = flow;
+		adapter->ppe_add_table_fail++;
 		goto err_subnet;
 	}
 	nh = zx_ppe_alloc(adapter->ppe_nh_used, ZX_PPE_NEXT_HOPS, 1);
 	if (nh < 0) {
 		ret = nh;
+		adapter->ppe_add_table_fail++;
 		goto err_flow;
 	}
 	rw.subnet = subnet;
@@ -608,21 +613,21 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	zx_mac_words(eth.h_dest, w + 1);
 	ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_NEXT_HOP, nh, w, 3);
 	if (ret)
-		goto err_nh;
+		goto err_program;
 	zx_ppe_flow_entry(&rw, w);
 	ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_FLOW, flow, w, 3);
 	if (ret)
-		goto err_nh;
+		goto err_program;
 	ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_AGING, slot[1], w, 0);
 	if (ret)
-		goto err_nh;
+		goto err_program;
 	zx_ppe_hash_entry(&t, flow, brport,
 			  pppoe_in ? -ZX_PPE_PPPOE_HLEN : sid ? ZX_PPE_PPPOE_HLEN : 0, w);
 	ret = zx_pp_write(adapter, ZX_CLA_BASE,
 			  slot[1] < ZX_PPE_HASH0_SIZE ? ZX_CLA_HASH0 : ZX_CLA_HASH1,
 			  slot[1] % ZX_PPE_HASH0_SIZE, w, 9);
 	if (ret)
-		goto err_nh;
+		goto err_program;
 
 	e->cookie = f->cookie;
 	e->hash = slot[1];
@@ -651,6 +656,9 @@ err_entry:
 	zx_pp_write(adapter, ZX_CLA_BASE,
 		    slot[1] < ZX_PPE_HASH0_SIZE ? ZX_CLA_HASH0 : ZX_CLA_HASH1,
 		    slot[1] % ZX_PPE_HASH0_SIZE, w, 0);
+	goto err_nh;
+err_program:
+	adapter->ppe_add_program_fail++;
 err_nh:
 	clear_bit(nh, adapter->ppe_nh_used);
 err_flow:

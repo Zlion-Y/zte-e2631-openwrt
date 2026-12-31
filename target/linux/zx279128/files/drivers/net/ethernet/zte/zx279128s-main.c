@@ -1240,6 +1240,9 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	seq_printf(s, "ppe_active=%u ppe_flows=%u ppe_add_skip=%u ppe_add_fail=%u\n",
 		   adapter->ppe_active, adapter->ppe_count,
 		   adapter->ppe_add_skip, adapter->ppe_add_fail);
+	seq_printf(s, "ppe_add_hash_busy=%u ppe_add_table_fail=%u ppe_add_program_fail=%u\n",
+		   READ_ONCE(adapter->ppe_add_hash_busy), READ_ONCE(adapter->ppe_add_table_fail),
+		   READ_ONCE(adapter->ppe_add_program_fail));
 	seq_printf(s, "sw_members=%#x sw_fdb_deleted=%u\n",
 		   adapter->sw_members,
 		   adapter->sw_fdb_deleted);

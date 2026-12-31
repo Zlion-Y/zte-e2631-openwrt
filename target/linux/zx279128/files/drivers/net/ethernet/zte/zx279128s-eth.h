@@ -351,6 +351,9 @@ struct zx_eth_adapter {
 	u32			ppe_count;
 	u32			ppe_add_skip;	/* flows the hardware cannot take */
 	u32			ppe_add_fail;	/* no free entry, access timeout */
+	u32			ppe_add_hash_busy;
+	u32			ppe_add_table_fail;
+	u32			ppe_add_program_fail;
 	/* upstream entries of Wi-Fi stations' flows, by tuple (RCU) */
 	DECLARE_HASHTABLE(ppe_up_ht, 8);
 	u32			ppe_up_count;
