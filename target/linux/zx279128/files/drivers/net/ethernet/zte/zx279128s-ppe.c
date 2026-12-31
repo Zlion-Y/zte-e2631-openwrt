@@ -23,6 +23,7 @@
 #include <linux/iopoll.h>
 #include <linux/ip.h>
 #include <linux/jhash.h>
+#include <linux/moduleparam.h>
 #include <linux/rhashtable.h>
 #include <linux/slab.h>
 #include <net/flow_offload.h>
@@ -119,6 +120,10 @@ struct zx_ppe_entry {
  * downloads: keep the last ones for flows that carry the payload.
  */
 #define ZX_PPE_UP_RESERVE	32
+
+static bool zx_ppe_log_idm_collision;
+module_param_named(ppe_log_idm_collision, zx_ppe_log_idm_collision, bool, 0600);
+MODULE_PARM_DESC(ppe_log_idm_collision, "log IPv4 downstream IDM tuples that cannot get either PPE slot");
 
 const struct rhashtable_params zx_ppe_ht_params = {
 	.head_offset		= offsetof(struct zx_ppe_entry, node),
@@ -579,12 +584,14 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		slot[1] = slot[0];
 	else if (test_bit(slot[1], adapter->ppe_hash_used)) {
 		adapter->ppe_add_hash_busy++;
-		if (brport == ZX_IDM_BRPORT)
+		if (brport == ZX_IDM_BRPORT) {
 			adapter->ppe_add_hash_busy_idm++;
-		dev_dbg_ratelimited(adapter->dev,
-				    "PPE IPv4 slots busy: proto=%u %pI4:%u -> %pI4:%u port=%d slots=%u/%u\n",
-				    t.proto, &t.saddr, ntohs(t.sport), &t.daddr,
-				    ntohs(t.dport), brport, slot[0], slot[1]);
+			if (READ_ONCE(zx_ppe_log_idm_collision))
+				dev_info_ratelimited(adapter->dev,
+					"PPE IPv4 IDM slots busy: proto=%u %pI4:%u -> %pI4:%u slots=%u/%u\n",
+					t.proto, &t.saddr, ntohs(t.sport), &t.daddr,
+					ntohs(t.dport), slot[0], slot[1]);
+		}
 		return -EBUSY;
 	}
 
