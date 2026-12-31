@@ -65,6 +65,10 @@ static bool zx_tx_verify;
 module_param_named(tx_verify, zx_tx_verify, bool, 0644);
 MODULE_PARM_DESC(tx_verify, "verify GMAC TX payloads before submission");
 
+static bool zx_rx_cache_alias = true;
+module_param_named(rx_cache_alias, zx_rx_cache_alias, bool, 0444);
+MODULE_PARM_DESC(rx_cache_alias, "map a separate cacheable view of the GMAC RX pool");
+
 /* ---- BMU helpers --------------------------------------------------- */
 
 /*
@@ -1268,6 +1272,7 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	seq_printf(s, "rx_alias=%u rx_nobuf=%u rx_rel_fail=%u rx_bad=%u\n",
 		   adapter->rx_alias_cnt, adapter->rx_nobuf_cnt,
 		   adapter->rx_rel_fail, adapter->rx_bad_cnt);
+	seq_printf(s, "rx_alias_enabled=%u\n", !!adapter->rx_alias);
 	seq_printf(s, "ppe_active=%u ppe_flows=%u ppe_add_skip=%u ppe_add_fail=%u\n",
 		   adapter->ppe_active, adapter->ppe_count,
 		   adapter->ppe_add_skip, adapter->ppe_add_fail);
@@ -1402,7 +1407,8 @@ static int zx_eth_probe(struct platform_device *pdev)
 	adapter->rx_ring_dma = adapter->buf_pool_dma + ZX_RX_OFFSET;
 	adapter->tx_ring = adapter->buffer_pool + ZX_TX_OFFSET;
 	adapter->tx_ring_dma = adapter->buf_pool_dma + ZX_TX_OFFSET;
-	zx_rx_alias_init(adapter);
+	if (zx_rx_cache_alias)
+		zx_rx_alias_init(adapter);
 
 	ret = zx_hw_init(adapter);
 	if (ret)
