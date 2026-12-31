@@ -108,6 +108,12 @@ static bool zx_idm_up_data;
 module_param_named(idm_up_data, zx_idm_up_data, bool, 0644);
 MODULE_PARM_DESC(idm_up_data, "offload unmerged IPv4 TCP upload data from Wi-Fi stations");
 
+#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+static bool zx_e2631_tcp_nogro = true;
+module_param_named(e2631_tcp_nogro, zx_e2631_tcp_nogro, bool, 0644);
+MODULE_PARM_DESC(e2631_tcp_nogro, "keep E2631 Wi-Fi IPv4 TCP upload data out of GRO");
+#endif
+
 static bool zx_idm_rx_page_pool;
 module_param_named(idm_rx_page_pool, zx_idm_rx_page_pool, bool, 0644);
 MODULE_PARM_DESC(idm_rx_page_pool, "use recycled DMA pages to refill the IDM RX ring");
@@ -168,6 +174,10 @@ struct zx_idm {
 	u64	tx, tx_done, tx_full, tx_err, up_diverted;
 	u64	up_fast, up_fast_bytes;
 	atomic64_t up_gro_bypass, up_fallback;
+#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+	bool e2631;
+	atomic64_t tcp_nogro;
+#endif
 	u64	irqs, irqs_last, storms;
 	u32	polls, empty_polls, budget_polls;
 };
@@ -462,17 +472,49 @@ static bool zx_idm_up_data_flow(struct zx_idm *idm, const struct sk_buff *skb)
 }
 
 #if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+/* Keep the verified software forwarding path independent of PPE tables. */
+static bool zx_e2631_keep_tcp_segment(const struct sk_buff *skb)
+{
+	const struct iphdr *iph = (const struct iphdr *)skb->data;
+	const struct tcphdr *th = (const struct tcphdr *)(iph + 1);
+	struct net_device *br;
+	unsigned int hlen;
+
+	if (!skb->dev || !skb->dev->ieee80211_ptr ||
+	    skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
+	    skb_headlen(skb) < sizeof(*iph) + sizeof(*th) ||
+	    !skb_mac_header_was_set(skb) ||
+	    skb->data != skb_mac_header(skb) + ETH_HLEN)
+		return false;
+	if (iph->version != 4 || iph->ihl != 5 || iph->protocol != IPPROTO_TCP ||
+	    ip_is_fragment(iph) || th->doff < 5)
+		return false;
+	hlen = sizeof(*iph) + th->doff * 4;
+	if (ntohs(iph->tot_len) <= hlen || ntohs(iph->tot_len) > skb->len)
+		return false;
+
+	br = netdev_master_upper_dev_get_rcu(skb->dev);
+	return br && netif_is_bridge_master(br) &&
+	       ether_addr_equal(eth_hdr(skb)->h_dest, br->dev_addr);
+}
+
 bool zx_idm_rx_pre_gro(struct napi_struct *napi, struct sk_buff *skb)
 {
 	struct zx_idm *idm;
+	bool offload = READ_ONCE(zx_idm_up_data) && READ_ONCE(zx_idm_up);
+	bool safe = READ_ONCE(zx_e2631_tcp_nogro);
 	bool bypass = false;
 
-	if (!READ_ONCE(zx_idm_up_data) || !READ_ONCE(zx_idm_up))
+	if (!offload && !safe)
 		return false;
 	rcu_read_lock();
 	idm = rcu_dereference(zx_idm_fast);
-	if (idm && zx_idm_up_data_flow(idm, skb)) {
+	if (offload && idm && zx_idm_up_data_flow(idm, skb)) {
 		atomic64_inc(&idm->up_gro_bypass);
+		bypass = true;
+	} else if (safe && idm && idm->e2631 && !READ_ONCE(idm->stopped) &&
+		   zx_e2631_keep_tcp_segment(skb)) {
+		atomic64_inc(&idm->tcp_nogro);
 		bypass = true;
 	}
 	rcu_read_unlock();
@@ -750,6 +792,10 @@ static int zx_idm_show(struct seq_file *s, void *data)
 	seq_printf(s, "up_data=%u up_gro_bypass=%lld up_fast=%llu up_fast_bytes=%llu up_fallback=%lld\n",
 		   READ_ONCE(zx_idm_up_data), atomic64_read(&idm->up_gro_bypass),
 		   up_fast, up_fast_bytes, atomic64_read(&idm->up_fallback));
+#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
+	seq_printf(s, "e2631_tcp_nogro=%u tcp_nogro=%lld\n",
+		   idm->e2631 && READ_ONCE(zx_e2631_tcp_nogro), atomic64_read(&idm->tcp_nogro));
+#endif
 	seq_printf(s, "irqs=%llu (linux irq %d) storms=%llu napi_thread=%s cpu %d\n",
 		   idm->irqs, idm->irq, idm->storms,
 		   idm->napi.thread ? idm->napi.thread->comm : "-",
@@ -917,7 +963,8 @@ int zx_idm_init(struct zx_eth_adapter *adapter)
 
 	adapter->idm = idm;
 #if IS_BUILTIN(CONFIG_ZX279128S_ETH)
-	if (!ret)
+	idm->e2631 = of_machine_is_compatible("zte,zxhn-e2631");
+	if (!ret || idm->e2631)
 		rcu_assign_pointer(zx_idm_fast, idm);
 #endif
 	dev_info(dev, "IDM: up, %s, ring %pad\n", idm->use_irq ? "interrupt" : "polling",
