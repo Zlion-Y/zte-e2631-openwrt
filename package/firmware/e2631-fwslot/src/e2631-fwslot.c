@@ -22,9 +22,11 @@
  * Bootloader, tag, wifi and config partitions are never touched.
  */
 #include <errno.h>
+#include <endian.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <linux/jffs2.h>
 #include <mtd/mtd-user.h>
 
 #include "e2631-slot26.h"
@@ -72,7 +75,6 @@
 #define H_NEW		0x1f8
 #define H_CRC2		0x1fc	/* CRC32 over [0x00:0x1fc] - covers the serial */
 
-#define PRODUCT		"ZXHN E2631 V1.0.0"
 #define ZWRT_SLOT_VERSION "OpenWrt ZWRT"
 
 /* The two firmware slots, by absolute offset in the whole flash. */
@@ -744,6 +746,112 @@ struct package {
 	uint32_t body_len;
 };
 
+/* Seed a fresh JFFS2 overlay with the same root-level file as mtd -j.
+ * The NAND writer programs full eraseblocks once. Leave clean markers to
+ * JFFS2 so the image works with both in-band and OOB clean markers.
+ */
+static int seed_config_overlay(uint8_t *overlay, size_t capacity, FILE *archive,
+			       size_t size)
+{
+	static const char name[] = "sysupgrade.tgz";
+	const size_t block = E2631_SLOT_ERASESIZE;
+	const size_t chunk = 4096;
+	struct jffs2_raw_dirent dirent = {
+		.magic.v16 = htole16(JFFS2_MAGIC_BITMASK),
+		.nodetype.v16 = htole16(JFFS2_NODETYPE_DIRENT),
+		.totlen.v32 = htole32(sizeof(dirent) + sizeof(name) - 1),
+		.pino.v32 = htole32(1),
+		.version.v32 = htole32(1),
+		.ino.v32 = htole32(2),
+		.nsize = sizeof(name) - 1,
+		.type = DT_REG,
+	};
+	struct jffs2_raw_inode inode = {
+		.magic.v16 = htole16(JFFS2_MAGIC_BITMASK),
+		.nodetype.v16 = htole16(JFFS2_NODETYPE_INODE),
+		.ino.v32 = htole32(2),
+		.mode.m = htole32(S_IFREG | 0600),
+		.isize.v32 = htole32(size),
+	};
+	size_t pos = (sizeof(dirent) + sizeof(name) - 1 + 3) & ~(size_t)3;
+	uint32_t version = 0;
+
+	if (!size || pos > capacity || capacity % block) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	dirent.hdr_crc.v32 = htole32(crc32_update(0, &dirent,
+						offsetof(struct jffs2_raw_dirent, hdr_crc)));
+	dirent.node_crc.v32 = htole32(crc32_update(0, &dirent,
+						 offsetof(struct jffs2_raw_dirent, node_crc)));
+	dirent.name_crc.v32 = htole32(crc32_update(0, name, sizeof(name) - 1));
+	memcpy(overlay, &dirent, sizeof(dirent));
+	memcpy(overlay + sizeof(dirent), name, sizeof(name) - 1);
+
+	for (size_t offset = 0; offset < size; ) {
+		size_t len = size - offset < chunk ? size - offset : chunk;
+		size_t node_len = sizeof(inode) + len;
+		size_t padded_len = (node_len + 3) & ~(size_t)3;
+		uint8_t *data;
+
+		if (padded_len > block - pos % block)
+			pos += block - pos % block;
+		/* Leave the rest of the overlay for the restored files and GC. */
+		if (pos > capacity || padded_len > capacity - pos) {
+			errno = ENOSPC;
+			return -1;
+		}
+
+		data = overlay + pos + sizeof(inode);
+		if (fread(data, 1, len, archive) != len) {
+			errno = EIO;
+			return -1;
+		}
+		inode.totlen.v32 = htole32(node_len);
+		inode.hdr_crc.v32 = htole32(crc32_update(0, &inode,
+						       offsetof(struct jffs2_raw_inode, hdr_crc)));
+		inode.version.v32 = htole32(++version);
+		inode.offset.v32 = htole32(offset);
+		inode.csize.v32 = inode.dsize.v32 = htole32(len);
+		inode.data_crc.v32 = htole32(crc32_update(0, data, len));
+		inode.node_crc.v32 = htole32(crc32_update(0, &inode,
+							offsetof(struct jffs2_raw_inode, data_crc)));
+		memcpy(overlay + pos, &inode, sizeof(inode));
+		pos += padded_len;
+		offset += len;
+	}
+	return 0;
+}
+
+static void stage_config_backup(const char *path, uint8_t *overlay, size_t size)
+{
+	/* Leave at least half the eraseblocks available for restore and GC. */
+	size_t capacity = size / E2631_SLOT_ERASESIZE / 2 * E2631_SLOT_ERASESIZE;
+	struct stat st;
+	FILE *archive = fopen(path, "rb");
+
+	if (!archive)
+		die("cannot open sysupgrade configuration backup");
+	if (fstat(fileno(archive), &st) < 0)
+		die("cannot stat sysupgrade configuration backup");
+	if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+		errno = EINVAL;
+		die("invalid sysupgrade configuration backup");
+	}
+	if ((uint64_t)st.st_size > capacity) {
+		errno = ENOSPC;
+		die("sysupgrade configuration backup exceeds the JFFS2 budget");
+	}
+	if (seed_config_overlay(overlay, capacity, archive, st.st_size) < 0)
+		die("could not prepare the sysupgrade configuration backup");
+	if (fgetc(archive) != EOF || ferror(archive)) {
+		errno = EIO;
+		die("sysupgrade configuration backup changed while reading");
+	}
+	fclose(archive);
+}
+
 static int write_block(struct mtd *m, uint64_t ofs, const uint8_t *buf,
 		       uint8_t *readback)
 {
@@ -1042,12 +1150,27 @@ static void slot_state_read(int s, struct slot_state *st)
 	close(m.fd);
 }
 
+static bool slot_product_supported(const uint8_t *hdr)
+{
+	static const char *const products[] = {
+		"ZXHN E1630 V1.0.0",
+		"ZXHN E2631 V1.0.0",
+		"ZXHN E2633 V1.0.0",
+		"ZXHN E2638 V1.0.0",
+	};
+
+	for (size_t i = 0; i < sizeof(products) / sizeof(products[0]); i++)
+		if (!memcmp(hdr + H_PRODUCT, products[i], strlen(products[i])))
+			return true;
+	return false;
+}
+
 static const char *upgrade_guard(const struct slot_state *other)
 {
 	if (!other->known)
 		return "cannot read the factory fallback slot";
 	if (other->identity != ID_VENDOR || other->layout != SLOT_LAYOUT_VENDOR ||
-	    memcmp(other->hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1))
+	    !slot_product_supported(other->hdr))
 		return "the other slot does not contain a factory system";
 	if (!other->intact)
 		return "the factory fallback slot failed integrity verification";
@@ -1153,7 +1276,7 @@ static uint32_t native_overlay(const char *path)
 	return blocks * E2631_SLOT_ERASESIZE;
 }
 
-static int cmd_native(const char *path, bool check)
+static int cmd_native(const char *path, bool check, const char *backup)
 {
 	static const uint8_t marker[16] = {
 		0x33, 0x33, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xcc,
@@ -1182,11 +1305,11 @@ static int cmd_native(const char *path, bool check)
 	slot_state_read(running, &current);
 	slot_state_read(running ^ 1, &fallback);
 	if (!current.intact || current.layout != SLOT_LAYOUT_VAR ||
-	    memcmp(current.hdr + H_PRODUCT, PRODUCT, sizeof(PRODUCT) - 1) ||
+	    !slot_product_supported(current.hdr) ||
 	    rd32(current.hdr, H_SLOT_START) != slot_start[running] ||
 	    rd32(current.hdr, H_SLOT0) != slot_start[0] ||
 	    rd32(current.hdr, H_SLOT1) != slot_start[1])
-		die("native upgrade requires an intact running E2631 variable-slot image");
+		die("native upgrade requires an intact running ZWRT variable-slot image for a supported product");
 	why = upgrade_guard(&fallback);
 	if (why)
 		die(why);
@@ -1229,8 +1352,11 @@ static int cmd_native(const char *path, bool check)
 	p.body_len = E2631_SLOT_ROOTFS + rend + overlay;
 	if (rlen > rend || !e2631_slot_layout_valid(p.body_len, rend))
 		die("E2631 image exceeds the 26 MiB logical slot limit");
-	if (!check)
+	if (!check) {
 		memset(rf + used, 0xff, rend - used);
+		if (backup)
+			stage_config_backup(backup, rf + rend, overlay);
+	}
 
 	slot_open_or_die(&m, running, !check);
 	if (m.base || m.info.size != slot_span || m.info.erasesize != block)
@@ -1265,6 +1391,8 @@ static int cmd_native(const char *path, bool check)
 	       check ? "preflight passed" : "write verified",
 	       p.body_len / E2631_SLOT_ERASESIZE + 1,
 	       map.phys[p.body_len / E2631_SLOT_ERASESIZE]);
+	if (backup)
+		puts("E2631 configuration backup written and verified");
 	return 0;
 }
 
@@ -1441,13 +1569,13 @@ int main(int argc, char **argv)
 	crc_init();
 	if (argc == 2 && !strcmp(argv[1], "userdata-state"))
 		return cmd_userdata_state();
-	if (argc == 3 &&
-	    (!strcmp(argv[1], "native-check") || !strcmp(argv[1], "native-upgrade"))) {
+	if ((argc == 3 && !strcmp(argv[1], "native-check")) ||
+	    ((argc == 3 || argc == 4) && !strcmp(argv[1], "native-upgrade"))) {
 		bool check = !strcmp(argv[1], "native-check");
 
 		if (!check)
 			lock_slot_write();
-		return cmd_native(argv[2], check);
+		return cmd_native(argv[2], check, argc == 4 ? argv[3] : NULL);
 	}
 	if (argc == 2 && !strcmp(argv[1], "upgrade-check"))
 		return cmd_upgrade_check();
@@ -1466,7 +1594,7 @@ int main(int argc, char **argv)
 
 	fprintf(stderr,
 		"usage: e2631-fwslot native-check <sysupgrade.tar>    verify the image and slot prerequisites\n"
-		"       e2631-fwslot native-upgrade <sysupgrade.tar>  update from the sysupgrade RAMFS\n"
+		"       e2631-fwslot native-upgrade <sysupgrade.tar> [backup.tar.gz]\n"
 		"       e2631-fwslot upgrade-check                  verify the factory fallback slot\n"
 		"       e2631-fwslot switch                         verify and select the other slot\n"
 		"       e2631-fwslot boot <0|1>                     verify and select the named slot\n"

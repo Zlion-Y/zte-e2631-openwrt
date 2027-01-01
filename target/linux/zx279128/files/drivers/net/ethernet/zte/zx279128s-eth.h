@@ -87,8 +87,11 @@
 #define ZX_TM_BUF_START		(ZX_TM_BASE + 0xf4)
 #define ZX_TM_BUF_END		(ZX_TM_BASE + 0xf8)
 #define ZX_TM_TAB_LIMIT		(ZX_TM_BASE + 0xfc)
+#define ZX_TM_TAB0_LIMIT	2048
 #define ZX_TM_INT_STATUS	(ZX_TM_BASE + 0x100)
 #define ZX_TM_INT_MASK		(ZX_TM_BASE + 0x104)	/* 1: masked */
+#define ZX_TM_TABLE_INIT0	(ZX_TM_BASE + 0x128)
+#define ZX_TM_TABLE_INIT1	(ZX_TM_BASE + 0x130)
 #define  ZX_TM_INT_RX		GENMASK_U32(1, 0)		/* frames for the CPU */
 
 /* Traffic manager tables, reached through an indirect access window */
@@ -128,9 +131,15 @@
 #define ZX_BMU_FREE_STATUS	(ZX_BMU_BASE + 0xdc)
 #define  ZX_BMU_FREE_SLOTS	GENMASK(8, 3)
 #define ZX_BMU_THRES1		(ZX_BMU_BASE + 0x48)
+#define  ZX_BMU_LIST_WRITE	GENMASK(31, 16)
+#define  ZX_BMU_LIST_READ	GENMASK(15, 0)
 #define ZX_BMU_THRES2		(ZX_BMU_BASE + 0x4c)
 #define ZX_BMU_LIMIT1		(ZX_BMU_BASE + 0x58)
 #define ZX_BMU_LIMIT2		(ZX_BMU_BASE + 0x5c)
+#define ZX_BMU_EXT_COUNT	(ZX_BMU_BASE + 0x80)
+#define ZX_BMU_EXT_COUNT2	(ZX_BMU_BASE + 0x84)
+#define ZX_BMU_LOCAL_COUNT2	(ZX_BMU_BASE + 0x8c)
+#define ZX_BMU_LOCAL_COUNT	(ZX_BMU_BASE + 0x88)
 
 /* DMA engine between the switch and the CPU */
 #define ZX_DMA_BASE		(ZX_TM_BASE + 0x10000)
@@ -245,6 +254,7 @@
 /* RX ring of queue q at ZX_RX_OFFSET + q * 16 KiB (1024 descriptors) */
 #define ZX_RX_QUEUE_STRIDE	0x4000
 #define ZX_RX_QUEUES		8
+#define ZX_DMA_TX_PTR		(ZX_DMA_BASE + 0x6c)
 #define ZX_DMA_TX_DONE		(ZX_DMA_BASE + 0x68)
 
 struct zx_eth_adapter;
@@ -308,6 +318,14 @@ struct zx_eth_adapter {
 
 	u32			tx_cur_idx;
 	u32			tx_pending;
+	bool			tx_poll_enabled;	/* protected by tx_lock */
+	atomic_t		tx_poll_runs;
+	u32			tx_pending_max;
+	u32			tx_queue_limited;
+	u32			tx_staged;
+	u32			tx_readback;
+	u32			tx_readback_mismatch;
+	u8			tx_scratch[1536];
 	u32			tx_complete_cnt;
 	u32			tx_done_excess;
 	u32			bmu_free_slots;
@@ -349,10 +367,14 @@ struct zx_eth_adapter {
 	u32			ppe_count;
 	u32			ppe_add_skip;	/* flows the hardware cannot take */
 	u32			ppe_add_fail;	/* no free entry, access timeout */
+	u32			ppe_add_hash_busy;
+	u32			ppe_add_hash_busy_idm;
+	u32			ppe_add_table_fail;
+	u32			ppe_add_program_fail;
 	/* upstream entries of Wi-Fi stations' flows, by tuple (RCU) */
 	DECLARE_HASHTABLE(ppe_up_ht, 8);
 	u32			ppe_up_count;
-	u32			ppe_idm_flows;	/* downstream flows given to the IDM */
+	u32			ppe_idm_flows;	/* successful downstream IDM installs */
 
 	/* Wi-Fi offload engine, NULL if not in use */
 	struct zx_idm		*idm;
@@ -371,6 +393,8 @@ struct zx_eth_adapter {
 	unsigned int		sw_fdb_count;
 	u8			sw_fdb_mac[ZX_SW_FDB_QUEUE][ETH_ALEN];
 	u32			sw_fdb_deleted;
+	bool			boot_rx;
+	u16			tx_gap_base;
 	struct notifier_block	sw_netdev_nb;
 	struct notifier_block	sw_switchdev_nb;
 	struct notifier_block	sw_switchdev_blocking_nb;
@@ -400,6 +424,7 @@ void zx_idm_stop(struct zx_eth_adapter *adapter);
 void zx_idm_debugfs_init(struct zx_eth_adapter *adapter, struct dentry *dir);
 int zx_idm_flow_port(struct zx_eth_adapter *adapter, struct net_device *dev);
 bool zx_idm_up_ok(struct zx_eth_adapter *adapter, struct net_device *dev);
+bool zx_idm_rx_pre_gro(struct napi_struct *napi, struct sk_buff *skb);
 
 /* zx279128s-switch.c */
 void zx_sw_init(struct zx_eth_adapter *adapter);

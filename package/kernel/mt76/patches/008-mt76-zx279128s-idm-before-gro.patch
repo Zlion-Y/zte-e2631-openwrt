@@ -1,0 +1,30 @@
+Subject: [PATCH] mt76: keep eligible ZX279128S IDM uploads unmerged
+
+Let the built-in ZX279128S driver choose which single frames can go to
+its existing netdev ingress hook before GRO merges them. Other targets
+and unmatched packets retain the normal mt76 receive path.
+
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -5,6 +5,10 @@
+ #include <linux/sched.h>
+ #include <linux/of.h>
+ #include "mt76.h"
++
++#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
++bool zx_idm_rx_pre_gro(struct napi_struct *napi, struct sk_buff *skb);
++#endif
+ 
+ #define CHAN2G(_idx, _freq) {			\
+ 	.band = NL80211_BAND_2GHZ,		\
+@@ -1578,6 +1582,10 @@
+ 
+ 	list_for_each_entry_safe(skb, tmp, &list, list) {
+ 		skb_list_del_init(skb);
++#if IS_BUILTIN(CONFIG_ZX279128S_ETH)
++		if (zx_idm_rx_pre_gro(napi, skb))
++			continue;
++#endif
+ 		napi_gro_receive(napi, skb);
+ 	}
+ }
