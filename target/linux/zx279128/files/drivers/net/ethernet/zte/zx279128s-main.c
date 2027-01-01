@@ -1400,6 +1400,41 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		   READ_ONCE(adapter->ppe_add_hash_busy), READ_ONCE(adapter->ppe_add_table_fail),
 		   READ_ONCE(adapter->ppe_add_program_fail));
 	seq_printf(s, "ppe_add_hash_busy_idm=%u\n", READ_ONCE(adapter->ppe_add_hash_busy_idm));
+	/* installs by direction (to-IDM is ppe_idm_flows, up_entries the
+	 * current count), then why the skipped flows were skipped: one per
+	 * attempt, in the order zx_ppe_flow_add() checks them
+	 */
+	seq_printf(s, "ppe_add_up_idm=%u ppe_add_down_idm=%u ppe_add_wired=%u up_entries=%u up_reserve=%u\n",
+		   READ_ONCE(adapter->ppe_add_up), READ_ONCE(adapter->ppe_idm_flows),
+		   READ_ONCE(adapter->ppe_add_wired), READ_ONCE(adapter->ppe_up_count),
+		   ZX_PPE_UP_RESERVE);
+	seq_printf(s, "ppe_skip_ingress=%u ppe_skip_encap=%u ppe_skip_encap_double=%u ppe_skip_no_addr=%u ppe_skip_ipv6=%u\n",
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_INGRESS]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_ENCAP]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_ENCAP_DOUBLE]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_NO_ADDR]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_IPV6]));
+	seq_printf(s, "ppe_skip_ethertype=%u ppe_skip_proto=%u ppe_skip_no_ports=%u ppe_skip_action=%u ppe_skip_pppoe_action=%u\n",
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_ETHERTYPE]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_PROTO]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_NO_PORTS]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_ACTION]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_PPPOE_ACTION]));
+	seq_printf(s, "ppe_skip_pppoe_udp=%u pppoe_up_skip=%u up_reserve_skip=%u ppe_skip_no_egress=%u ppe_skip_egress_port=%u\n",
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_PPPOE_UDP]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_PPPOE_UP]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_UP_RESERVE]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_NO_EGRESS]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_EGRESS_PORT]));
+	seq_printf(s, "ppe_skip_egress_bridge=%u ppe_skip_mac=%u ppe_add_hash_busy_up=%u\n",
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_EGRESS_BRIDGE]),
+		   READ_ONCE(adapter->ppe_skip[ZX_PPE_SKIP_MAC]),
+		   READ_ONCE(adapter->ppe_add_hash_busy_up));
+	seq_printf(s, "ppe_add_table_fail_subnet=%u ppe_add_table_fail_flow=%u ppe_add_table_fail_nh=%u ppe_add_timeout=%u\n",
+		   READ_ONCE(adapter->ppe_add_table_fail_subnet),
+		   READ_ONCE(adapter->ppe_add_table_fail_flow),
+		   READ_ONCE(adapter->ppe_add_table_fail_nh),
+		   READ_ONCE(adapter->ppe_add_timeout));
 	seq_printf(s, "sw_members=%#x sw_fdb_deleted=%u\n",
 		   adapter->sw_members,
 		   adapter->sw_fdb_deleted);

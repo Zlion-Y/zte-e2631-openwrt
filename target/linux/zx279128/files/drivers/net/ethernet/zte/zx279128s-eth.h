@@ -204,6 +204,13 @@
  * be offloaded at a time. More would reuse the rewrite of another flow.
  */
 #define ZX_PPE_FLOWS		128
+/*
+ * Upstream entries take PPE flows only to save the CPU the ACKs of
+ * downloads: once ppe_count reaches ZX_PPE_FLOWS - ZX_PPE_UP_RESERVE, no
+ * new Wi-Fi uplink half is installed (up_reserve_skip); the last ones stay
+ * for flows that carry the payload.
+ */
+#define ZX_PPE_UP_RESERVE	32
 #define ZX_PPE_NEXT_HOPS	512
 #define ZX_PPE_SUBNETS		16
 /* IPv4 TCP/UDP: extract index 9 and its rule; hashed with this rule id */
@@ -213,8 +220,33 @@
 /* Word 0 of a classifier hash entry */
 #define ZX_CLA_W0_FLOW		GENMASK(31, 25)	/* packet modifier rewrite index */
 #define ZX_CLA_W0_FWD		BIT(24)		/* forward to the egress port */
-#define ZX_CLA_W0_EGRESS	GENMASK(15, 12)	/* bridge port, ZX_BRPORT() */
+#define ZX_CLA_W0_EGRESS		GENMASK(15, 12)	/* bridge port, ZX_BRPORT() */
 #define ZX_CLA_W0_BITS		0x44		/* as in every stock entry */
+
+/* Why zx_ppe_flow_add() refused a flow: ppe_add_skip by reason.  Each
+ * attempt counts the first reason that applies, in the order the driver
+ * checks them (see the dma_state names in zx279128s-main.c).
+ */
+enum zx_ppe_skip_reason {
+	ZX_PPE_SKIP_INGRESS,	/* ingress neither a switch port nor the IDM uplink */
+	ZX_PPE_SKIP_ENCAP,	/* ingress encapsulation other than one PPPoE header */
+	ZX_PPE_SKIP_ENCAP_DOUBLE, /* a second PPPoE layer, in or out */
+	ZX_PPE_SKIP_NO_ADDR,	/* no address type in the match */
+	ZX_PPE_SKIP_IPV6,	/* IPv6 addresses */
+	ZX_PPE_SKIP_ETHERTYPE,	/* not the IPv4 ethertype */
+	ZX_PPE_SKIP_PROTO,	/* neither TCP nor UDP */
+	ZX_PPE_SKIP_NO_PORTS,	/* no IPv4 addresses or ports in the match */
+	ZX_PPE_SKIP_ACTION,	/* an action the hardware cannot apply */
+	ZX_PPE_SKIP_PPPOE_ACTION, /* a PPPoE push without a session id, or a second one */
+	ZX_PPE_SKIP_PPPOE_UDP,	/* PPPoE push of UDP: no MTU check after the insert */
+	ZX_PPE_SKIP_PPPOE_UP,	/* Wi-Fi uplink with PPPoE in or out */
+	ZX_PPE_SKIP_UP_RESERVE, /* Wi-Fi uplink once the last flows are reserved */
+	ZX_PPE_SKIP_NO_EGRESS,	/* no redirect action */
+	ZX_PPE_SKIP_EGRESS_PORT, /* egress is not a switch port where one is needed */
+	ZX_PPE_SKIP_EGRESS_BRIDGE, /* egress bridge the IDM does not serve */
+	ZX_PPE_SKIP_MAC,	/* no valid MAC rewrite */
+	ZX_PPE_SKIP_NUM
+};
 
 /* Bridge ports: 0 is the PON side, 1-5 are the switch ports 0-4 */
 #define ZX_BRPORT(p)		((p) + 1)
@@ -371,6 +403,20 @@ struct zx_eth_adapter {
 	u32			ppe_add_hash_busy_idm;
 	u32			ppe_add_table_fail;
 	u32			ppe_add_program_fail;
+	/* ppe_add_skip by reason, the Wi-Fi uplink among the hash collisions,
+	 * and the installs by direction (ppe_idm_flows is the to-IDM count)
+	 */
+	u32			ppe_skip[ZX_PPE_SKIP_NUM];
+	u32			ppe_add_hash_busy_up;
+	u32			ppe_add_up;	/* installs of Wi-Fi uplink halves */
+	u32			ppe_add_wired;	/* installs neither to nor from the IDM */
+	/* ppe_add_table_fail by the table that had no entry, and the writes
+	 * that timed out on any path (counted in table/program_fail as well)
+	 */
+	u32			ppe_add_table_fail_subnet;
+	u32			ppe_add_table_fail_flow;
+	u32			ppe_add_table_fail_nh;
+	u32			ppe_add_timeout;
 	/* upstream entries of Wi-Fi stations' flows, by tuple (RCU) */
 	DECLARE_HASHTABLE(ppe_up_ht, 8);
 	u32			ppe_up_count;

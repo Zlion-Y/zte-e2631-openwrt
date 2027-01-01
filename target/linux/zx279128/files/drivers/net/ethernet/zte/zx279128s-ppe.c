@@ -115,12 +115,6 @@ struct zx_ppe_entry {
 	struct rcu_head		rcu;
 };
 
-/*
- * Upstream entries take PPE flows only to save the CPU the ACKs of
- * downloads: keep the last ones for flows that carry the payload.
- */
-#define ZX_PPE_UP_RESERVE	32
-
 static bool zx_ppe_log_idm_collision;
 module_param_named(ppe_log_idm_collision, zx_ppe_log_idm_collision, bool, 0600);
 MODULE_PARM_DESC(ppe_log_idm_collision, "log IPv4 downstream IDM tuples that cannot get either PPE slot");
@@ -394,8 +388,18 @@ static u32 zx_ppe_up_key(u8 proto, __be32 saddr, __be32 daddr, __be16 sport, __b
 			    ((__force u32)sport << 16 | (__force u32)dport) ^ proto, 0);
 }
 
+/* Count the first reason a flow cannot take; the caller reports the skip
+ * (ppe_add_skip), the reason tells which policy or limit did it.
+ */
+static int zx_ppe_skip_flow(struct zx_eth_adapter *adapter,
+			    enum zx_ppe_skip_reason reason)
+{
+	adapter->ppe_skip[reason]++;
+	return -EOPNOTSUPP;
+}
+
 int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
-			   struct flow_cls_offload *f)
+				   struct flow_cls_offload *f)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct flow_action_entry *act;
@@ -438,7 +442,7 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 			up = zx_idm_up_ok(adapter, idev);
 			rcu_read_unlock();
 			if (!up)
-				return -EOPNOTSUPP;
+				return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_INGRESS);
 		}
 	}
 
@@ -452,8 +456,10 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	for (i = 0; i < tuple->encap_num; i++) {
 		if (tuple->in_vlan_ingress & BIT(i))
 			continue;
-		if (tuple->encap[i].proto != htons(ETH_P_PPP_SES) || pppoe_in)
-			return -EOPNOTSUPP;
+		if (tuple->encap[i].proto != htons(ETH_P_PPP_SES))
+			return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ENCAP);
+		if (pppoe_in)
+			return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ENCAP_DOUBLE);
 		pppoe_in = true;
 	}
 
@@ -461,10 +467,12 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		struct flow_match_control match;
 
 		flow_rule_match_control(rule, &match);
+		if (match.key->addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS)
+			return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_IPV6);
 		if (match.key->addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS)
-			return -EOPNOTSUPP;
+			return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_NO_ADDR);
 	} else {
-		return -EOPNOTSUPP;
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_NO_ADDR);
 	}
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
@@ -472,15 +480,15 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 
 		flow_rule_match_basic(rule, &match);
 		if (match.key->n_proto != htons(ETH_P_IP))
-			return -EOPNOTSUPP;
+			return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ETHERTYPE);
 		t.proto = match.key->ip_proto;
 	}
 	if (t.proto != IPPROTO_TCP && t.proto != IPPROTO_UDP)
-		return -EOPNOTSUPP;
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_PROTO);
 
 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
-		return -EOPNOTSUPP;
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_NO_PORTS);
 	{
 		struct flow_match_ipv4_addrs addrs;
 		struct flow_match_ports ports;
@@ -511,7 +519,7 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 				else if (act->mangle.offset == offsetof(struct iphdr, daddr))
 					new_daddr = (__force __be32)act->mangle.val;
 				else
-					return -EOPNOTSUPP;
+					return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ACTION);
 				break;
 			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
 			case FLOW_ACT_MANGLE_HDR_TYPE_UDP: {
@@ -525,12 +533,12 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 				} else if (act->mangle.offset == 2) {
 					rw.new_dport = cpu_to_be16(val);
 				} else {
-					return -EOPNOTSUPP;
+					return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ACTION);
 				}
 				break;
 			}
 			default:
-				return -EOPNOTSUPP;
+				return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ACTION);
 			}
 			break;
 		case FLOW_ACTION_CSUM:
@@ -540,39 +548,49 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 			break;
 		case FLOW_ACTION_PPPOE_PUSH:
 			if (sid || !act->pppoe.sid)
-				return -EOPNOTSUPP;
+				return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_PPPOE_ACTION);
 			sid = act->pppoe.sid;
 			break;
 		default:
 			/* VLAN and tunnel encapsulation are not supported */
-			return -EOPNOTSUPP;
+			return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ACTION);
 		}
 	}
 
-	/* PPPoE to PPPoE is not handled; upstream UDP has no MTU check */
-	if ((pppoe_in && sid) || (sid && t.proto == IPPROTO_UDP))
-		return -EOPNOTSUPP;
+	/* PPPoE to PPPoE is not handled; upstream UDP has no MTU check.
+	 * The UDP reason comes first, so a Wi-Fi uplink PPPoE UDP flow
+	 * counts as PPPoE UDP, not as a PPPoE uplink.
+	 */
+	if (pppoe_in && sid)
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_ENCAP_DOUBLE);
+	if (sid && t.proto == IPPROTO_UDP)
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_PPPOE_UDP);
 
 	if (!odev)
-		return -EOPNOTSUPP;
-	if (up && (sid || pppoe_in || adapter->ppe_count >= ZX_PPE_FLOWS - ZX_PPE_UP_RESERVE))
-		return -EOPNOTSUPP;
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_NO_EGRESS);
+	/* A Wi-Fi uplink with PPPoE either way is not done, and the last
+	 * ZX_PPE_UP_RESERVE flows are kept for the payload directions.
+	 */
+	if (up && (sid || pppoe_in))
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_PPPOE_UP);
+	if (up && adapter->ppe_count >= ZX_PPE_FLOWS - ZX_PPE_UP_RESERVE)
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_UP_RESERVE);
 	if (zx_eth_is_port(odev)) {
 		brport = ZX_BRPORT(((struct zx_eth_priv *)netdev_priv(odev))->port);
 	} else if (!sid && !pppoe_in && !up) {
 		/*
 		 * The flow leaves through the bridge itself, not through one of
 		 * our ports: the station is on a port the flowtable does not
-		 * cover, Wi-Fi. The IDM takes it and hands it to the bridge.
+		 * cover, Wi-Fi.  The IDM takes it and hands it to the bridge.
 		 */
 		brport = zx_idm_flow_port(adapter, odev);
 		if (brport < 0)
-			return brport;
+			return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_EGRESS_BRIDGE);
 	} else {
-		return -EOPNOTSUPP;
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_EGRESS_PORT);
 	}
 	if (!is_valid_ether_addr(eth.h_source) || !is_valid_ether_addr(eth.h_dest))
-		return -EOPNOTSUPP;
+		return zx_ppe_skip_flow(adapter, ZX_PPE_SKIP_MAC);
 
 	rw.sip = new_saddr != t.saddr;
 	rw.dip = new_daddr != t.daddr;
@@ -584,6 +602,8 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		slot[1] = slot[0];
 	else if (test_bit(slot[1], adapter->ppe_hash_used)) {
 		adapter->ppe_add_hash_busy++;
+		if (up)
+			adapter->ppe_add_hash_busy_up++;
 		if (brport == ZX_IDM_BRPORT) {
 			adapter->ppe_add_hash_busy_idm++;
 			if (READ_ONCE(zx_ppe_log_idm_collision))
@@ -599,22 +619,38 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	if (!e)
 		return -ENOMEM;
 
+	/* The allocation paths count ppe_add_table_fail as before; the
+	 * per-table fields only when the table is full, ppe_add_timeout when
+	 * a write did not complete (also on the program path below).
+	 */
 	subnet = zx_ppe_subnet_get(adapter, eth.h_source, rw.sip ? new_saddr : 0, sid);
 	if (subnet < 0) {
 		ret = subnet;
 		adapter->ppe_add_table_fail++;
+		if (ret == -ENOSPC)
+			adapter->ppe_add_table_fail_subnet++;
+		else
+			adapter->ppe_add_timeout++;
 		goto err_free;
 	}
 	flow = zx_ppe_alloc(adapter->ppe_flow_used, ZX_PPE_FLOWS, 1);
 	if (flow < 0) {
 		ret = flow;
 		adapter->ppe_add_table_fail++;
+		if (ret == -ENOSPC)
+			adapter->ppe_add_table_fail_flow++;
+		else
+			adapter->ppe_add_timeout++;
 		goto err_subnet;
 	}
 	nh = zx_ppe_alloc(adapter->ppe_nh_used, ZX_PPE_NEXT_HOPS, 1);
 	if (nh < 0) {
 		ret = nh;
 		adapter->ppe_add_table_fail++;
+		if (ret == -ENOSPC)
+			adapter->ppe_add_table_fail_nh++;
+		else
+			adapter->ppe_add_timeout++;
 		goto err_flow;
 	}
 	rw.subnet = subnet;
@@ -652,8 +688,11 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		goto err_entry;
 	set_bit(e->hash, adapter->ppe_hash_used);
 	adapter->ppe_count++;
+	/* installs by direction: to the IDM, from the IDM, or between ports */
 	if (brport == ZX_IDM_BRPORT)
 		adapter->ppe_idm_flows++;
+	else if (!up)
+		adapter->ppe_add_wired++;
 	if (up) {
 		e->up = true;
 		e->up_proto = t.proto;
@@ -663,6 +702,7 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		e->up_dport = t.dport;
 		hash_add_rcu(adapter->ppe_up_ht, &e->up_node,
 			     zx_ppe_up_key(t.proto, t.saddr, t.daddr, t.sport, t.dport));
+		adapter->ppe_add_up++;
 		WRITE_ONCE(adapter->ppe_up_count, adapter->ppe_up_count + 1);
 	}
 	return 0;
@@ -674,6 +714,8 @@ err_entry:
 	goto err_nh;
 err_program:
 	adapter->ppe_add_program_fail++;
+	if (ret == -ETIMEDOUT)
+		adapter->ppe_add_timeout++;
 err_nh:
 	clear_bit(nh, adapter->ppe_nh_used);
 err_flow:
