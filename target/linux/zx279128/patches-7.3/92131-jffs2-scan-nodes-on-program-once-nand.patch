@@ -1,0 +1,26 @@
+Subject: [PATCH] jffs2: scan physical nodes on program-once NAND
+
+On program-once NAND the clean marker is a full in-band page. The
+summary writer records the filesystem's clean marker size even for a
+block seeded by sysupgrade without a marker. A subsequent scan then
+inserts a synthetic marker before an inode already at offset zero,
+which hits the raw node reference ordering assertion.
+
+Read the actual nodes on these volumes. This also handles blocks with
+summaries produced by earlier kernels without modifying the overlay.
+
+--- a/fs/jffs2/scan.c
++++ b/fs/jffs2/scan.c
+@@ -484,7 +484,11 @@ static int jffs2_scan_eraseblock(struct jffs2_sb_info *c,
+ 	}
+ #endif
+ 
+-	if (jffs2_sum_active()) {
++	/*
++	 * Summaries can advertise an in-band clean marker on an eraseblock
++	 * populated before the filesystem first mounted it.
++	 */
++	if (jffs2_sum_active() && !c->mtd->program_once) {
+ 		struct jffs2_sum_marker *sm;
+ 		void *sumptr = NULL;
+ 		uint32_t sumlen;
