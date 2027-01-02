@@ -3110,8 +3110,8 @@ msgstr "已安装的 sing-box 版本：%s"
 msgid "sing-box is not installed."
 msgstr "尚未安装 sing-box。"
 
-msgid "Upload the lite APK provided with the firmware. The core is installed on the 47 MiB userdata volume."
-msgstr "上传随固件提供的精简版 APK，核心会安装到 47 MiB 用户数据分区。"
+msgid "Upload %s to install the core on the 47 MiB userdata volume."
+msgstr "上传 %s，将核心安装到 47 MiB 用户数据分区。"
 
 msgid "Download the optional full core"
 msgstr "下载可选的全功能核心"

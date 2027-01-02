@@ -33,6 +33,9 @@ install_core() {
 	userdata_ready || fail userdata_unavailable
 	archive_hash=$(sha256sum "$work/core.apk") || fail wrong_package
 	case "${archive_hash%% *}" in
+		669cc50fe2b6bb418131f3332aa6eb131235658a990bbcdd9dee3e54aa411c46)
+			core_sha256=619fa8cfff16f800b57b7ec89fb68a79f950f113093871924826edea0792a3c0
+			;;
 		e68c2bd2f068f3bf2825d559ae468f6aa3640520467f78bd202743282c7087f9)
 			core_sha256=47332a06bb8b51b105702f243f07e94d243dd6db135fca1871a31e0d99ffd202
 			;;

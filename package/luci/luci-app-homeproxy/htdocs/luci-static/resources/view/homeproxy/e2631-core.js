@@ -73,7 +73,8 @@ return view.extend({
 		return E('div', { class: 'cbi-map' }, [
 			E('h2', _('Install Core')),
 			status,
-			E('p', _('Upload the lite APK provided with the firmware. The core is installed on the 47 MiB userdata volume.')),
+			E('p', _('Upload %s to install the core on the 47 MiB userdata volume.')
+				.format('sing-box-e2631-lite-1.14.11-r2.apk')),
 			E('p', E('a', { href: releaseUrl, target: '_blank', rel: 'noopener' }, _('Download the optional full core'))),
 			upload
 		]);
