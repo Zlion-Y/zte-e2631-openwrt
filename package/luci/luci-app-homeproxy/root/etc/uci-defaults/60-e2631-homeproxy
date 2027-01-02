@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions.sh
+
+gid=$(group_add_next sing-box) || exit 1
+user_exists sing-box || user_add sing-box "" "$gid" || exit 1
+exit 0

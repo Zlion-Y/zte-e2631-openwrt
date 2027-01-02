@@ -1,0 +1,92 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -eu
+umask 077
+
+upload=/tmp/e2631-sing-box.apk
+state=/tmp/e2631-sing-box.status
+userdata=/mnt/userdata
+core_dir="$userdata/sing-box"
+
+fail() {
+	printf '%s\n' "$1" >&2
+	exit 1
+}
+
+userdata_ready() {
+	awk -v path="$userdata" '$2 == path && $3 == "ubifs" && $4 ~ /^rw(,|$)/ { found = 1 } END { exit !found }' /proc/mounts
+}
+
+cleanup() {
+	[ -z "$pending" ] || rm -f "$pending"
+	rm -rf "$work"
+}
+
+install_core() {
+	[ -f "$upload" ] && [ ! -L "$upload" ] || fail missing_upload
+	work=$(mktemp -d /tmp/e2631-sing-box.XXXXXX) || fail write_failed
+	pending=
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM
+	mv "$upload" "$work/core.apk" || fail missing_upload
+	userdata_ready || fail userdata_unavailable
+	archive_hash=$(sha256sum "$work/core.apk") || fail wrong_package
+	case "${archive_hash%% *}" in
+		e68c2bd2f068f3bf2825d559ae468f6aa3640520467f78bd202743282c7087f9)
+			core_sha256=47332a06bb8b51b105702f243f07e94d243dd6db135fca1871a31e0d99ffd202
+			;;
+		# E2631 OpenWrt v1.9.4 full core, for users who need optional features.
+		0637bab7795b48bd2244167d5e9572f9c4d55dc6d28ae2e61e0fe3d924981701)
+			core_sha256=6423f1442938484dbdd0054f7872f460cfce2c6f9a85daffff132bdeef7c281f
+			;;
+		*) fail wrong_package ;;
+	esac
+
+	# The known APK digest lets us extract without importing a signing key.
+	apk --allow-untrusted extract --destination "$work" "$work/core.apk" >/dev/null 2>&1 || fail extract_failed
+	core="$work/usr/bin/sing-box"
+	printf '%s  %s\n' "$core_sha256" "$core" | sha256sum -cs || fail wrong_core
+	version=$("$core" version -n) || fail incompatible_core
+
+	userdata_ready || fail userdata_unavailable
+	if [ -e "$core_dir" ] || [ -L "$core_dir" ]; then
+		[ -d "$core_dir" ] && [ ! -L "$core_dir" ] || fail unsafe_destination
+	else
+		mkdir -m 0755 "$core_dir" || fail write_failed
+	fi
+	[ ! -d "$core_dir/sing-box" ] || fail unsafe_destination
+
+	if [ ! -f "$core_dir/sing-box" ] ||
+		! printf '%s  %s\n' "$core_sha256" "$core_dir/sing-box" | sha256sum -cs; then
+		pending=$(mktemp "$core_dir/.sing-box.XXXXXX") || fail write_failed
+		cp "$core" "$pending" && chmod 0755 "$pending" && sync "$pending" || fail write_failed
+		printf '%s  %s\n' "$core_sha256" "$pending" | sha256sum -cs || fail write_failed
+		mv -f "$pending" "$core_dir/sing-box" || fail write_failed
+		pending=
+		sync || fail write_failed
+	fi
+
+	printf '%s\n' "$version"
+}
+
+[ "$#" -le 1 ] || fail invalid_arguments
+exec 9>/tmp/e2631-sing-box.lock
+flock -n 9 || fail busy
+
+case "${1-}" in
+	'') install_core ;;
+	start)
+		printf 'running\n' >"$state" || fail write_failed
+		(
+			trap '' HUP
+			if result=$(install_core 2>&1); then
+				printf 'done %s\n' "$result"
+			else
+				printf 'failed %s\n' "${result:-write_failed}"
+			fi >"$state"
+		) </dev/null >/dev/null 2>&1 &
+		printf 'started\n'
+		;;
+	*) fail invalid_arguments ;;
+esac

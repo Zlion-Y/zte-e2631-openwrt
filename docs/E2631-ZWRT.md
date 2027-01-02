@@ -80,6 +80,14 @@ m 为独立 APK，n 为取消选择。本地向 scripts/configure-firmware.py
 传入 --packages-file，或使用 --add-packages 和 --remove-packages
 调整默认集合。GitHub Actions 配方在 .github/deferred-workflows/。
 
+E2631 固件内置中文 HomeProxy。在 LuCI 的「服务 → HomeProxy →
+安装核心」上传随固件提供的 sing-box 精简版 APK。等待状态显示安装成功，
+再到「节点设置」添加节点。安装使用独立的 userdata UBIFS 卷，核心位于
+`/mnt/userdata/sing-box/sing-box`。安装期间路由器继续正常转发。
+需要确认 userdata 已以读写模式挂载。精简版保留 QUIC 和 uTLS，
+省去 gVisor、WireGuard、Tailscale、Clash API。需要这些功能时可选页面链接的全功能版，
+并为核心的临时写入预留空间。
+
 ## 原厂首装
 
 首装以完整的 E2631 原厂系统为起点。已经安装 OP 的设备先备份

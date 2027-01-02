@@ -38,7 +38,7 @@ define Device/zte_zxhn-e2631
 	kmod-nft-offload ubi-utils block-mount e2631-fwslot \
 	luci-light luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
 	luci-theme-design luci-app-e2631-stock luci-i18n-e2631-stock-zh-cn libustream-mbedtls \
-	zmeshd luci-app-zmesh zmesh-agent
+	zmeshd luci-app-zmesh zmesh-agent luci-app-homeproxy
   IMAGES := sysupgrade.tar
   IMAGE/sysupgrade.tar := e2631-slot26-kernel | uImage none -n E2631-slot-v1 | \
 	check-size 4194272 | e2631-slot26-tar | append-metadata

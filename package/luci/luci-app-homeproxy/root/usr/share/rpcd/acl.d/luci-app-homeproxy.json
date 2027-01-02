@@ -1,0 +1,39 @@
+{
+	"luci-app-homeproxy": {
+		"description": "Grant access to homeproxy configuration",
+		"read": {
+			"file": {
+				"/etc/homeproxy/scripts/update_subscriptions.uc": [ "exec" ],
+				"/var/run/homeproxy/homeproxy.log": [ "read" ],
+				"/var/run/homeproxy/sing-box-c.log": [ "read" ],
+				"/var/run/homeproxy/sing-box-s.log": [ "read" ]
+			},
+			"ubus": {
+				"service": [ "list" ],
+				"luci.homeproxy": [ "*" ]
+			},
+			"uci": [ "homeproxy" ]
+		},
+		"write": {
+			"file": {
+				"/tmp/homeproxy_certificate.tmp": [ "write" ]
+			},
+			"uci": [ "homeproxy" ]
+		}
+	},
+	"e2631-homeproxy-core": {
+		"description": "Install the E2631 HomeProxy core",
+		"read": {
+			"cgi-io": [ "exec" ],
+			"ubus": { "file": [ "read" ], "luci.homeproxy": [ "singbox_get_features" ] },
+			"file": { "/tmp/e2631-sing-box.status": [ "read" ] }
+		},
+		"write": {
+			"cgi-io": [ "upload" ],
+			"file": {
+				"/tmp/e2631-sing-box.apk": [ "write" ],
+				"/usr/libexec/e2631-install-sing-box start": [ "exec" ]
+			}
+		}
+	}
+}
