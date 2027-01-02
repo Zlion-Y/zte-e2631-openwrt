@@ -19,7 +19,7 @@ LUCI_DEPENDS:= \
 PKG_NAME:=luci-app-homeproxy
 # Vendored upstream snapshot fadaa676104f59ff6ace480a780a258d846d0aec.
 PKG_VERSION:=2026.10.02
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 override LUCI_LANGUAGES:=
 
 define Build/Prepare/luci-app-homeproxy
