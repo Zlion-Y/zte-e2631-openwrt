@@ -11,6 +11,15 @@ import tarfile
 import zlib
 from pathlib import Path
 
+E2631_HANDOFFS = (
+    bytes.fromhex("083000e3 003249e3 00c0a0e3 00c083e5 4ff07ff5 090000ea")
+    + bytes.fromhex("00f020e3") * 10,
+    bytes.fromhex(
+        "003000e3 353249e3 00c093e5 0fc8cce3 00c083e5 4ff07ff5 003008e3 343249e3 "
+        "00c0a0e3 00c083e5 4ff07ff5 083000e3 003249e3 00c083e5 4ff07ff5 ffffffea"
+    ),
+)
+
 
 def validate_uimage(image, address, writable, slot_mib=None, variable=False):
     if len(image) < 64:
@@ -31,9 +40,7 @@ def validate_uimage(image, address, writable, slot_mib=None, variable=False):
             (name == b"E2631-slot-v1") != variable:
         raise ValueError("uImage name does not match the E2631 slot layout")
     zimage_offset = 0 if writable else 64
-    if not writable and payload[:24] != bytes.fromhex(
-        "083000e3 003249e3 00c0a0e3 00c083e5 4ff07ff5 090000ea"
-    ):
+    if not writable and payload[:64] not in E2631_HANDOFFS:
         raise ValueError("missing E2631 Ethernet reset handoff")
     if payload[zimage_offset + 36:zimage_offset + 40] != bytes.fromhex("18286f01"):
         raise ValueError("payload does not contain an ARM zImage")
