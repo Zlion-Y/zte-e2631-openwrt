@@ -8,6 +8,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 defer=${1:-25}
 mode=dual
 pending=/etc/e2631-wifi-boot-pending
+fallback=0
 
 log() { echo "e2631-wifi-boot: $*" > /dev/kmsg; }
 radio_ready() { iw phy 2>/dev/null | grep -q '^Wiphy'; }
@@ -43,9 +44,14 @@ if ! radio_ready; then
 		printf '%s\n' single > "$pending" || exit 1
 		sync
 		/sbin/e2631-wifi-on 0 single && radio_ready || exit 1
+		fallback=1
 	fi
 fi
 
+if [ "$fallback" = 1 ] && [ -x /etc/init.d/wpad ]; then
+	# After a driver reload, wpad can still hold the previous PHY names.
+	/etc/init.d/wpad restart || exit 1
+fi
 rm -f "$pending"
 wifi config
 config_load wireless
@@ -53,4 +59,7 @@ config_foreach e2631_radio_power wifi-device
 uci commit wireless
 e2631_wifi_seed_bssids || log "could not derive default AP MACs"
 wifi reload
+if [ "$fallback" = 1 ]; then
+	wifi up || exit 1
+fi
 log "MT7916 ready"
